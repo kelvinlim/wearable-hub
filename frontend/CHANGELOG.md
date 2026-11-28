@@ -4,6 +4,19 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [0.9.9] — 2026-11-28
+
+### Fixed
+
+- **Dark-mode study menu stays readable.** The STUDY pull-down on Subjects (List and
+  Coverage share it) opened a light menu while option text inherited the light dark-mode
+  color, so the placeholder and unselected studies washed out. The highlighted row was the
+  only one with enough contrast. Native selects now paint the open menu for the active
+  theme: option text, hover, the selected row, disabled options, and the placeholder.
+  The closed control stays readable in dark mode and light mode. The same rules cover the
+  other console selects that use the shared field styles (device, Google project, export
+  format, research-staff picker, and role).
+
 ## [0.9.8] — 2026-11-25
 
 ### Changed
