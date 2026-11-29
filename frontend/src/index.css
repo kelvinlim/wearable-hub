@@ -34,6 +34,56 @@ body {
   filter: invert(1);
 }
 
+/*
+ * Native <select> menus (study picker and the shared Select component).
+ * Dark mode sets a light color on the closed control. The option list
+ * inherits that color while the browser menu stays light, so the placeholder
+ * and unselected rows wash out. color-scheme follows the app theme (the
+ * .dark class on <html>), not the operating system. Explicit option colors
+ * cover browsers that still paint their own menu surface.
+ */
+select {
+  color-scheme: light;
+}
+
+select option {
+  background-color: var(--color-white);
+  color: var(--color-gray-800);
+}
+
+select option:hover,
+select option:focus,
+select option:checked {
+  background-color: var(--color-gray-200);
+  color: var(--color-gray-900);
+}
+
+select option:disabled {
+  background-color: var(--color-white);
+  color: var(--color-gray-600);
+}
+
+.dark select {
+  color-scheme: dark;
+}
+
+.dark select option {
+  background-color: var(--color-neutral-800);
+  color: var(--color-neutral-100);
+}
+
+.dark select option:hover,
+.dark select option:focus,
+.dark select option:checked {
+  background-color: var(--color-neutral-600);
+  color: var(--color-neutral-50);
+}
+
+.dark select option:disabled {
+  background-color: var(--color-neutral-800);
+  color: var(--color-neutral-300);
+}
+
 /* Coverage calendar bands. Order in each day cell is heart rate, steps, sleep. */
 .coverage-band-sufficient { background-color: #15803d; }
 .coverage-band-partial { background-color: #d97706; }
