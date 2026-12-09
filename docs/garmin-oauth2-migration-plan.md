@@ -1,8 +1,40 @@
 # Garmin Connect OAuth 1.0a → OAuth 2.0 migration plan
 
 Audience: Kelvin Lim and wearable-hub maintainers. This is the implementation brief
-for the Garmin auth cutover. **No migration code ships with this document** — it is
-the plan only.
+for the Garmin auth cutover.
+
+**Implementation status.** The OAuth 2.0 path is in the tree behind
+`GARMIN_AUTH_MODE` (default **`oauth1`**). Production enroll, push, backfill, and
+deregister stay on OAuth 1 until that variable is set to `oauth2` after Garmin
+converts the portal app. Operator steps:
+[garmin-oauth2-cutover.md](garmin-oauth2-cutover.md).
+
+Shipped in code, still unconfirmed live:
+
+- Config for client id/secret, `oauth2Confirm`, diauth token URL (overridable),
+  token-exchange URL, refresh skew. `GARMIN_AUTHORIZE_URL` remains the OAuth1
+  `oauthConfirm` URL. `garmin_oauth_redirect_uri` now defaults to the
+  `/wearable/enroll/callback` URI (section 2.2's old mismatch).
+- New enrolls follow the mode. Callbacks accept **both** `oauth_token` +
+  `oauth_verifier` and `code` + `state` (Garmin when the account's provider is
+  `garmin`) in either mode, so a mode switch does not strand a handshake.
+- Per-account discriminator `raw_token_json.oauth_version` (`1` or `2`). Legacy
+  rows with no stamp and a null `token_expires_at` are OAuth1. Bearer vs HMAC
+  follows the row, so mixed accounts work during the 30-day overlap.
+- Rotating refresh, committed before the next Garmin call, plus a scheduler
+  sweep (`GARMIN_REFRESH_INTERVAL_MINUTES`, default 60).
+- `python -m app.garmin_oauth_migrate` and superuser
+  `POST /admin/garmin/oauth2/user-ids` and `/exchange` (dry-run by default).
+
+Still blocked on Garmin or a device. Do not treat these as done:
+
+- Portal conversion and the OAuth2 client secret. `client_id` vs consumer key
+  is unconfirmed; empty `GARMIN_CLIENT_ID` falls back to the consumer key.
+- Live `expires_in`, token host, refresh rotation, token-exchange request body
+  and response keys, permissions JSON, and `userPermissionsChange` shape.
+  Parsers log keys only and are marked `TODO(garmin-oauth2)`.
+- Phase 0 inventory, the support email, and the Phase 7 image restart.
+- Deleting the OAuth1 callback branch after 2026-12-31.
 
 **Hard deadline:** Garmin retires OAuth 1.0 on **2026-12-31**. A Garmin device is
 not available for live testing until **~2026-12-09 / 12-10**. Work that does not
@@ -87,8 +119,10 @@ Push ingest and daily writers (`app/dailywrite.py`) are **auth-agnostic**. They
 do not need an OAuth rewrite. Tests:
 [`backend/tests/test_garmin_ingest.py`](../backend/tests/test_garmin_ingest.py),
 [`backend/tests/test_garmin_backfill.py`](../backend/tests/test_garmin_backfill.py).
-There is **no** dedicated Garmin enroll/OAuth unit test today (Oura has
-callback tests in `test_oura_ingest.py`; Garmin should get the same).
+Enroll/OAuth unit tests (mocked HTTP) live in
+[`backend/tests/test_garmin_oauth2.py`](../backend/tests/test_garmin_oauth2.py)
+and
+[`backend/tests/test_garmin_oauth_migrate.py`](../backend/tests/test_garmin_oauth_migrate.py).
 
 ### 2.2 Config (OAuth1)
 
@@ -98,14 +132,15 @@ From `Settings` / `.env.sample`:
 |---|---|---|
 | `GARMIN_CONSUMER_KEY` / `garmin_consumer_key` | `""` | OAuth1 consumer key |
 | `GARMIN_CONSUMER_SECRET` / `garmin_consumer_secret` | `""` | OAuth1 consumer secret |
-| `GARMIN_OAUTH_REDIRECT_URI` / `garmin_oauth_redirect_uri` | **`https://lnpitask.umn.edu/enroll/callback`** (no `/wearable`) | Passed as OAuth1 `callback_uri` |
+| `GARMIN_OAUTH_REDIRECT_URI` / `garmin_oauth_redirect_uri` | `https://lnpitask.umn.edu/wearable/enroll/callback` | Passed as OAuth1 `callback_uri` and as the OAuth2 `redirect_uri`. (Previously the code default omitted `/wearable/`.) |
 | `GARMIN_REQUEST_TOKEN_URL` | `https://connectapi.garmin.com/oauth-service/oauth/request_token` | Leg 1 |
 | `GARMIN_AUTHORIZE_URL` | `https://connect.garmin.com/oauthConfirm` | Leg 2 (user consent) |
 | `GARMIN_ACCESS_TOKEN_URL` | `https://connectapi.garmin.com/oauth-service/oauth/access_token` | Leg 3 |
 | `GARMIN_API_BASE` | `https://apis.garmin.com/wellness-api/rest` | `GET /user/id`, `DELETE /user/registration`, `GET /backfill/{type}` |
 
-**.env.sample and the portal doc disagree with the `config.py` default.**
-Production is supposed to use:
+**The `config.py` default now matches `.env.sample` and the portal doc**
+(fixed with the OAuth2 implementation). Production should still set the env
+var explicitly. The URI is:
 
 `https://lnpitask.umn.edu/wearable/enroll/callback`
 
@@ -404,7 +439,10 @@ Token-exchange is also documented as "once your app is enabled for OAuth 2".
 ## 5. Phased implementation checklist
 
 Implement in this order. Each item names the file/function to touch.
-**This PR does not do these edits.**
+**Code for Phases 1–6 is in the tree behind `GARMIN_AUTH_MODE=oauth1`.**
+Phase 0, the prod `.env` edit, deleting the OAuth1 callback after 2026-12-31,
+and Phase 7 (image restart on lnpitask) are still operational.
+Runbook: [garmin-oauth2-cutover.md](garmin-oauth2-cutover.md).
 
 ### Phase 0 — Now, no device (ops + inventory)
 
@@ -732,8 +770,9 @@ Gated; not copied into this repo. Re-open the latest copies before coding.
 
 ## 10. Non-goals (this PR and this migration)
 
-- **No application code** in the PR that first lands this document — only
-  this plan and optional cross-links from existing Garmin docs.
+- **No behavior change while `GARMIN_AUTH_MODE` stays `oauth1` (the default).**
+  The implementation PR adds the OAuth2 path beside the OAuth1 path; it does
+  not turn OAuth2 on.
 - **No Personal API path.** It cannot represent research subjects and has
   no refresh token.
 - **No PING/PULL rewrite.** Stay on PUSH. The extra callback token param

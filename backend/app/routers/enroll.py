@@ -7,13 +7,13 @@ customizes the page copy, and launches that provider's OAuth:
   - **Fitbit (Google Health):** OAuth2 + PKCE — patterned on
     [fitbitreg/fitbit_flask.py](fitbitreg/fitbit_flask.py); state + PKCE verifier persisted on the
     row (keyed by `state`), request-safe across restart/concurrency.
-  - **Garmin:** OAuth 1.0a — the request token / secret are persisted on the same row (`state` /
-    `code_verifier`), keyed by the request token.
+  - **Garmin:** `GARMIN_AUTH_MODE=oauth1` (default) is OAuth 1.0a — request token / secret on
+    `state` / `code_verifier`. `oauth2` is PKCE S256 on those same columns (like Fitbit).
   - **Oura:** plain OAuth2 (confidential client, no PKCE) — only `state` is persisted.
 
-One `/enroll/callback` handles all three: Garmin is recognized by its OAuth1a params
-(`oauth_token`+`oauth_verifier`); Google and Oura both return `code`+`state`, so that branch
-looks the account up by `state` and dispatches on the account's provider.
+One `/enroll/callback` handles all three. An in-flight Garmin OAuth1 handshake still arrives
+as `oauth_token`+`oauth_verifier` (accepted in either mode). `code`+`state` is Google, Oura,
+and Garmin OAuth2 — the account looked up by `state` decides, including `provider == garmin`.
 """
 
 import logging
@@ -105,15 +105,20 @@ def enroll_start(entry_code: str = Form(...), db: Session = Depends(get_db)):
         )
 
     if acct.provider == garmin.NAME:
+        # Mode picks the handshake. Both modes persist (url lookup key, secret/verifier)
+        # on state / code_verifier. oauth1's key is the request token; oauth2's is state.
         try:
-            authorize_url, request_token, request_secret = garmin.start_auth()
+            authorize_url, handshake_key, handshake_secret = garmin.start_auth()
         except Exception:  # noqa: BLE001 — surface a friendly error instead of a 500
-            log.exception("Garmin request-token fetch failed for entry_code %s", code)
+            log.exception(
+                "Garmin authorization start failed (mode=%s) for entry_code %s",
+                garmin.auth_mode(), code,
+            )
             return RedirectResponse(
                 url=f"{pfx}/enroll?error=Could+not+start+Garmin+authorization", status_code=303
             )
-        acct.state = request_token
-        acct.code_verifier = request_secret
+        acct.state = handshake_key
+        acct.code_verifier = handshake_secret
         db.commit()
         return RedirectResponse(url=authorize_url, status_code=303)
 
@@ -151,21 +156,23 @@ def enroll_callback(
 ) -> HTMLResponse:
     """Provider redirects here. Dispatch by which OAuth params are present.
 
-    `oauth_token` + `oauth_verifier` → Garmin (OAuth1a). `code` + `state` is BOTH Google
-    (Fitbit) and Oura — those are told apart by the provider of the account the `state`
-    was stashed on.
+    `oauth_token` + `oauth_verifier` → Garmin OAuth1 (kept so an in-flight handshake can
+    finish after `GARMIN_AUTH_MODE` flips). `code` + `state` is Google, Oura, and Garmin
+    OAuth2 — told apart by the provider of the account the `state` was stashed on.
     """
     if error:
         return _page("Enrollment failed", f"<h1>Authorization denied</h1><p>{error}</p>", 400)
 
     if oauth_token and oauth_verifier:
-        return _garmin_callback(db, oauth_token, oauth_verifier)
+        return _garmin_oauth1_callback(db, oauth_token, oauth_verifier)
 
     if not code or not state:
         raise HTTPException(status_code=400, detail="Missing code or state")
     acct = db.scalar(select(ProviderAccount).where(ProviderAccount.state == state))
     if acct is None:
         raise HTTPException(status_code=400, detail="Unknown or expired state")
+    if acct.provider == garmin.NAME:
+        return _garmin_oauth2_callback(db, acct, code)
     if acct.provider == oura.NAME:
         return _oura_callback(db, acct, code)
     return _fitbit_callback(db, acct, code)
@@ -219,7 +226,7 @@ def _oura_callback(db: Session, acct: ProviderAccount, code: str) -> HTMLRespons
     return _enrolled_page("Oura Ring")
 
 
-def _garmin_callback(db: Session, oauth_token: str, oauth_verifier: str) -> HTMLResponse:
+def _garmin_oauth1_callback(db: Session, oauth_token: str, oauth_verifier: str) -> HTMLResponse:
     """Exchange the authorized Garmin request token for a user access token and store it."""
     acct = db.scalar(select(ProviderAccount).where(ProviderAccount.state == oauth_token))
     if acct is None:
@@ -231,10 +238,34 @@ def _garmin_callback(db: Session, oauth_token: str, oauth_verifier: str) -> HTML
 
     acct.access_token = encrypt(result.access_token)  # Garmin user access token (UAT)
     acct.refresh_token = encrypt(result.refresh_token) if result.refresh_token else None  # token secret
-    acct.token_expires_at = None  # Garmin tokens don't expire
+    acct.token_expires_at = None  # OAuth1 tokens don't expire
     acct.scope = result.scope
     acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
-    acct.raw_token_json = result.raw
+    acct.raw_token_json = result.raw  # includes oauth_version = 1
+    acct.registered = True
+    acct.state = None
+    acct.code_verifier = None
+
+    subject = db.get(Subject, acct.subject_id)
+    if subject:
+        subject.status = "registered"
+    db.commit()
+    return _enrolled_page("Garmin")
+
+
+def _garmin_oauth2_callback(db: Session, acct: ProviderAccount, code: str) -> HTMLResponse:
+    """Exchange a Garmin OAuth2 authorization code (PKCE) and store the rotating pair."""
+    if not acct.code_verifier:
+        raise HTTPException(status_code=400, detail="No PKCE verifier on record for this state")
+
+    result = garmin.exchange_code(code, acct.code_verifier)
+
+    acct.access_token = encrypt(result.access_token)
+    acct.refresh_token = encrypt(result.refresh_token) if result.refresh_token else None
+    acct.token_expires_at = result.expires_at
+    acct.scope = result.scope
+    acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
+    acct.raw_token_json = result.raw  # oauth_version = 2; permissions if the GET succeeded
     acct.registered = True
     acct.state = None
     acct.code_verifier = None

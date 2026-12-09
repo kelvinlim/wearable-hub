@@ -42,18 +42,50 @@ class Settings(BaseSettings):
     # AUTOMATIC = Google auto-creates per-user subscriptions on consent; MANUAL = we create them.
     gh_subscription_create_policy: str = "AUTOMATIC"
 
-    # --- Garmin Health API (OAuth 1.0a; second provider) ---
-    # Consumer key/secret from the Garmin Developer portal. OAuth1a tokens don't expire and
-    # there's no subscription API — Garmin pushes data to the per-datatype webhook endpoints.
+    # --- Garmin Health API (OAuth 1.0a today; OAuth 2.0 PKCE behind GARMIN_AUTH_MODE) ---
+    # Consumer key/secret from the Garmin Developer portal. Required for the OAuth1 enroll
+    # path and for signing POST /user/token-exchange. Keep them until OAuth1 is retired
+    # (2026-12-31) and every row has been exchanged. OAuth1a tokens don't expire.
     garmin_consumer_key: str = ""
     garmin_consumer_secret: str = ""
+    # Which handshake NEW enrollments start. `oauth1` (default) is the live 3-legged flow.
+    # `oauth2` starts PKCE against oauth2Confirm. In-flight callbacks of either kind are
+    # accepted regardless of this switch, so changing it does not strand a handshake.
+    # Per-account calls (deregister, backfill, refresh) follow the row's token version,
+    # not this flag — mixed OAuth1/OAuth2 rows work during the 30-day overlap.
+    garmin_auth_mode: str = "oauth1"  # oauth1 | oauth2
     # Subject OAuth callback (must match the redirect registered in the Garmin portal).
-    garmin_oauth_redirect_uri: str = "https://lnpitask.umn.edu/enroll/callback"
-    # Base URLs (confirm against current Garmin docs before live test).
+    # Host nginx strips /wearable and forwards /enroll/callback. This is NOT Google's
+    # unprefixed /enroll/callback.
+    garmin_oauth_redirect_uri: str = "https://lnpitask.umn.edu/wearable/enroll/callback"
+    # OAuth1 base URLs.
     garmin_request_token_url: str = "https://connectapi.garmin.com/oauth-service/oauth/request_token"
     garmin_authorize_url: str = "https://connect.garmin.com/oauthConfirm"
     garmin_access_token_url: str = "https://connectapi.garmin.com/oauth-service/oauth/access_token"
-    # Garmin Health (wellness) REST base — used for the user-id lookup and deregistration.
+    # OAuth2. client_id may be the consumer key or a new portal value — unconfirmed until
+    # Garmin converts the app. Empty GARMIN_CLIENT_ID falls back to the consumer key
+    # (see providers/garmin.py). The secret is new and only exists after conversion.
+    garmin_client_id: str = ""
+    garmin_client_secret: str = ""
+    garmin_oauth2_authorize_url: str = "https://connect.garmin.com/oauth2Confirm"
+    # Jul 2025 PKCE PDF host. Override if the converted app answers on another host.
+    garmin_token_url: str = "https://diauth.garmin.com/di-oauth2-service/oauth/token"
+    garmin_token_exchange_url: str = (
+        "https://apis.garmin.com/partner-gateway/rest/user/token-exchange"
+    )
+    # Refresh the access token this many seconds before token_expires_at.
+    garmin_refresh_skew_seconds: int = 600
+    # Once a refresh response includes refresh_token_expires_in, we store a local
+    # refresh_token_expires_at and rotate this early so a missed daily run cannot
+    # let the ~90-day refresh token lapse. Access-token skew stays at 600s.
+    garmin_refresh_token_skew_seconds: int = 172800  # 2 days
+    # Scheduler sweep for idle PUSH accounts (they never refresh via consolidation).
+    # 0 disables the job.
+    garmin_refresh_interval_minutes: int = 60
+    # Minimum spacing between OAuth1→OAuth2 token-exchange calls. Garmin's cap is
+    # 200/min; the provider clamps anything faster than that (see garmin_oauth_migrate).
+    garmin_token_exchange_min_interval_seconds: float = 0.6
+    # Garmin Health (wellness) REST base — user id, permissions, deregistration, backfill.
     garmin_api_base: str = "https://apis.garmin.com/wellness-api/rest"
     # Backfill (historical re-push) — Garmin caps each request at 90 days AND only serves ~30 days
     # before the user connected, so history is shallow. Only these summary types are **backfillable**;

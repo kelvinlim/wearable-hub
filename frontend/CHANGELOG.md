@@ -4,6 +4,28 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [Unreleased]
+
+### Added
+
+- **Garmin OAuth 2.0 (PKCE), gated by `GARMIN_AUTH_MODE`.** The default stays `oauth1`,
+  so enroll, push, backfill, and deregister are unchanged until Garmin converts the
+  portal app. `oauth2` adds PKCE enroll (`oauth2Confirm`), rotating refresh committed
+  before the next Garmin call, a scheduler sweep for idle push accounts, and Bearer
+  calls on rows whose `raw_token_json.oauth_version` is 2 (OAuth1 rows keep HMAC, so
+  mixed accounts work during the 30-day overlap). `python -m app.garmin_oauth_migrate`
+  backfills null Garmin user ids and batch-exchanges OAuth1 tokens (paced under
+  200/min, dry-run by default); the same actions are
+  `POST /admin/garmin/oauth2/user-ids` and `/exchange`. `userPermissionsChange` pushes
+  are stored and do not revoke. Cutover steps:
+  [docs/garmin-oauth2-cutover.md](../docs/garmin-oauth2-cutover.md).
+
+### Changed
+
+- **`GARMIN_OAUTH_REDIRECT_URI` default** is
+  `https://lnpitask.umn.edu/wearable/enroll/callback`, matching `.env.sample` and the
+  portal registration doc. Set the env var explicitly in production.
+
 ## [0.9.0] — 2026-10-11
 
 ### Added

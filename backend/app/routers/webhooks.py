@@ -31,7 +31,7 @@ from app.config import get_settings
 from app.crypto import decrypt
 from app.db import get_db
 from app.models import GoogleCredentialSet, HealthData, ProviderAccount
-from app.providers import fitbit_gh, oura
+from app.providers import fitbit_gh, garmin, oura
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -253,6 +253,9 @@ async def garmin_push(datatype: str, request: Request, db: Session = Depends(get
         if datatype == "deregistrations" or (isinstance(body, dict) and "deregistrations" in body):
             _garmin_deregister(db, body)
             return Response(status_code=200)
+        if _garmin_permissions_change(datatype, body):
+            _garmin_store_permissions(db, datatype, body)
+            return Response(status_code=200)
         garmin_ingest.ingest_push(db, datatype, body)
     except Exception:  # noqa: BLE001 — never let an error reach Garmin
         log.exception("Error processing Garmin %s push; returning 200 regardless", datatype)
@@ -364,6 +367,56 @@ async def oura_event(
         db.rollback()
 
     return Response(status_code=200)
+
+
+def _garmin_permissions_change(datatype: str, body) -> bool:
+    """True for the permissions webhook. Payload shape is unconfirmed — we only recognize
+    the datatype name from the PKCE docs (`userPermissionsChange`) or that key in the body.
+    """
+    if datatype.lower() == "userpermissionschange":
+        return True
+    return isinstance(body, dict) and isinstance(body.get("userPermissionsChange"), list)
+
+
+def _permission_items(datatype: str, body) -> list[dict]:
+    if isinstance(body, dict) and isinstance(body.get("userPermissionsChange"), list):
+        return [item for item in body["userPermissionsChange"] if isinstance(item, dict)]
+    if isinstance(body, list):
+        return [item for item in body if isinstance(item, dict)]
+    if isinstance(body, dict):
+        return [body]
+    return []
+
+
+def _garmin_store_permissions(db: Session, datatype: str, body) -> None:
+    """Land a permissions push and stash the last item on the account. Does not revoke.
+
+    TODO(garmin-oauth2): the live payload may say the grant is gone. Until we see one,
+    deregistration stays on the `deregistrations` webhook only. The item is stored whole
+    under `raw_token_json["permissions_event"]` with no field mapping.
+    """
+    for item in _permission_items(datatype, body):
+        acct = garmin_ingest.resolve_account(db, item)
+        db.add(
+            HealthData(
+                provider_account_id=acct.id if acct else None,
+                provider="garmin",
+                datatype="userPermissionsChange",
+                payload=item,
+            )
+        )
+        if acct is None:
+            log.info("Garmin userPermissionsChange landed unlinked; keys=%s", sorted(item.keys()))
+            continue
+        log.info(
+            "Garmin userPermissionsChange account=%s keys=%s", acct.id, sorted(item.keys())
+        )
+        raw = dict(acct.raw_token_json) if isinstance(acct.raw_token_json, dict) else {}
+        raw["permissions_event"] = item
+        if "oauth_version" not in raw:
+            raw["oauth_version"] = garmin.oauth_version(acct)
+        acct.raw_token_json = raw
+    db.commit()
 
 
 def _garmin_deregister(db: Session, body: dict) -> None:

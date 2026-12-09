@@ -63,14 +63,31 @@ def backfill_account(
 
     Loops the configured summary types × chunked windows. Never raises on a single failed request
     (one bad type/window shouldn't drop the rest); each result row records the HTTP status or error.
-    `db` is unused today (the work is all outbound) but kept for parity with the other ingest
-    entry points and a future audit-log write.
+    OAuth2 rows refresh (and commit the rotated pair) before the first Bearer call.
+    OAuth1 rows still pass the UAT and HMAC secret through unchanged.
     """
     settings = get_settings()
-    uat = decrypt(account.access_token)
-    secret = decrypt(account.refresh_token)
-    if not uat or not secret:
-        raise ValueError("Garmin account has no stored access token/secret")
+    try:
+        if garmin.is_oauth2(account):
+            from app.garmin_tokens import fresh_access_token
+
+            uat = fresh_access_token(db, account)
+            secret = None
+            bearer = True
+        else:
+            uat = decrypt(account.access_token)
+            secret = decrypt(account.refresh_token) if account.refresh_token else None
+            bearer = False
+            if not uat or not secret:
+                raise ValueError("Garmin account has no stored access token/secret")
+    except garmin.GrantRevokedError as exc:
+        log.info("Garmin backfill skipped; grant revoked for account %s: %s", account.id, exc)
+        if db is not None:
+            from app.accounts import mark_revoked
+
+            mark_revoked(db, account)
+            db.commit()
+        return [{"error": str(exc)}]
     use_types = types if types is not None else configured_types()
     max_days = settings.garmin_backfill_max_window_days
     spacing = max(0.0, settings.garmin_backfill_request_spacing_seconds)
@@ -86,8 +103,12 @@ def backfill_account(
             row = {"type": summary_type, "start": cstart.isoformat(), "end": cend.isoformat()}
             try:
                 # End bound is exclusive: midnight of the day after `cend`.
+                # OAuth1 stays positional so existing callers/fakes keep their signature.
+                # OAuth2 adds bearer=True (Authorization header, no HMAC secret).
+                extra = {"bearer": True} if bearer else {}
                 row["status"] = garmin.request_backfill(
-                    uat, secret, summary_type, _epoch(cstart), _epoch(cend + timedelta(days=1))
+                    uat, secret, summary_type, _epoch(cstart), _epoch(cend + timedelta(days=1)),
+                    **extra,
                 )
             except Exception as exc:  # noqa: BLE001 — record + continue
                 log.exception(

@@ -16,7 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Re
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from app import consolidation, garmin_backfill, garmin_ingest, oura_ingest
+from app import consolidation, garmin_backfill, garmin_ingest, garmin_oauth_migrate, oura_ingest
 from app.accounts import revoke_account
 from app.config import get_settings
 from app.crypto import decrypt, encrypt
@@ -867,6 +867,35 @@ def delete_oura_webhook(sub_id: str, _: User = Depends(require_superuser)) -> Re
             detail={"oura_status": exc.response.status_code, "oura_body": exc.response.text},
         ) from exc
     return Response(status_code=204)
+
+
+@router.post("/garmin/oauth2/user-ids")
+def garmin_backfill_user_ids(
+    dry_run: bool = True,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_superuser),
+) -> dict:
+    """Backfill null Garmin `provider_user_id` values. Dry-run (the default) does not call Garmin.
+
+    OAuth1 rows use a signed GET /user/id. OAuth2 rows use Bearer. A userId already stored on
+    another Garmin row is reported and stops the batch without writing that row.
+    """
+    return garmin_oauth_migrate.backfill_user_ids(db, dry_run=dry_run)
+
+
+@router.post("/garmin/oauth2/exchange")
+def garmin_oauth2_exchange(
+    dry_run: bool = True,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_superuser),
+) -> dict:
+    """Exchange registered OAuth1 Garmin tokens for OAuth2 tokens. Dry-run is the default.
+
+    The live run is paced under Garmin's 200/min cap and commits per row. It is the same
+    code as `python -m app.garmin_oauth_migrate exchange`. Prefer the CLI for a large cohort
+    so a proxy timeout cannot cut the batch off (a cut-off is safe to re-run).
+    """
+    return garmin_oauth_migrate.exchange_accounts(db, dry_run=dry_run)
 
 
 @router.post("/subscriptions/sync")

@@ -13,7 +13,7 @@ implementation status in this app. Host: **`https://lnpitask.umn.edu`**.
 
 | Portal field | URL | Notes |
 |---|---|---|
-| **OAuth callback** | `https://lnpitask.umn.edu/wearable/enroll/callback` | One `/enroll/callback` handles both providers, dispatched by params. Set as `GARMIN_OAUTH_REDIRECT_URI`. |
+| **OAuth callback** | `https://lnpitask.umn.edu/wearable/enroll/callback` | One `/enroll/callback` for Fitbit, Oura, and Garmin. OAuth1 Garmin arrives as `oauth_token`+`oauth_verifier`. OAuth2 Garmin, Fitbit, and Oura arrive as `code`+`state`; the account looked up by `state` picks the provider. Set as `GARMIN_OAUTH_REDIRECT_URI`. OAuth2 `redirect_uri` is an exact match — keep the `/wearable/` prefix. If the portal grows a second OAuth2 callback field after conversion, use this same URI. |
 | **Privacy policy** | `https://lnpitask.umn.edu/privacy` | Root; also reachable at `…/wearable/privacy`. Same copy Google's OAuth review uses. |
 | **Brand image** | `https://lnpitask.umn.edu/wearable/branding.png` | 300×300. Also served as **`…/wearable/branding.jpg`** and **`…/wearable/icon`** — use whichever the validator accepts. |
 
@@ -36,6 +36,7 @@ All follow `https://lnpitask.umn.edu/wearable/webhooks/garmin/<type>`. Configure
 | Epochs | `epochs` | ▫️ raw-landed in `health_data` (no daily mapping yet) |
 | Health Snapshot, Activities, Activity Details, Blood Pressures, MoveIQ, … | `<type>` | ▫️ raw-landed in `health_data` |
 | **Deregistration** | `deregistrations` | ✅ **required** — marks the account unregistered (revocation) |
+| **User permissions change** | `userPermissionsChange` | ✅ landed raw and stored on the account (`raw_token_json.permissions_event`). Does not revoke — disconnect stays on `deregistrations`. Payload shape is unconfirmed until a live event. |
 
 ✅ = mapped into `daily_health`; ▫️ = accepted + stored raw (still safe to register — it just isn't
 rolled up yet). Every datatype is accepted regardless of whether it's mapped.
@@ -64,14 +65,19 @@ pick whichever Garmin's branding-image validator accepts:
 ## 4. Implementation status (where this lives in code)
 
 - Webhook route: `POST /webhooks/garmin/{datatype}` — `app/routers/webhooks.py` (`garmin_push`).
-  Always returns 200; lands raw; dispatches `deregistrations` → `_garmin_deregister` → `mark_revoked`.
+  Always returns 200; lands raw; dispatches `deregistrations` → `_garmin_deregister` → `mark_revoked`,
+  and `userPermissionsChange` → store the event (does not revoke).
 - Aggregation: `app/garmin_ingest.py` `_APPLIERS` (the ✅ types) + `ingest_push`.
-- OAuth 1.0a + identity/deregister: `app/providers/garmin.py`.
+- OAuth 1.0a (default) and OAuth 2.0 PKCE + identity/deregister/backfill:
+  `app/providers/garmin.py`. Mode: `GARMIN_AUTH_MODE` (`oauth1` until cutover).
+- OAuth1→OAuth2 user-id backfill and token exchange:
+  `python -m app.garmin_oauth_migrate` (`app/garmin_oauth_migrate.py`).
 - Branding/privacy/home pages: `app/routers/public.py`.
 
 **OAuth 1 retires 2026-12-31.** The enroll/callback URL above stays the same
-under OAuth 2 (exact-match `redirect_uri`); only the handshake behind it
-changes. Implementation brief:
+under OAuth 2 (exact-match `redirect_uri`). New enrolls stay on OAuth 1 until
+`GARMIN_AUTH_MODE=oauth2`. Cutover steps:
+[garmin-oauth2-cutover.md](garmin-oauth2-cutover.md). Design notes:
 [garmin-oauth2-migration-plan.md](garmin-oauth2-migration-plan.md).
 
 ## 5. Google (Fitbit) equivalents — for reference

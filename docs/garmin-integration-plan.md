@@ -1,11 +1,11 @@
 # Garmin integration — plan
 
-> **Status.** The OAuth 1.0a + PUSH design below is what shipped (v0.3.x).
-> Garmin retires OAuth 1 on **2026-12-31**. Do not start a new OAuth1 feature
-> on this path — see
-> [garmin-oauth2-migration-plan.md](garmin-oauth2-migration-plan.md) for the
-> OAuth 2.0 + PKCE cutover (docs-only until implementation). Portal URLs:
-> [garmin-portal-registration.md](garmin-portal-registration.md).
+> **Status.** The OAuth 1.0a + PUSH design below is what shipped (v0.3.x) and
+> what production still runs. OAuth 2.0 + PKCE is implemented behind
+> `GARMIN_AUTH_MODE=oauth1` (default). Garmin retires OAuth 1 on **2026-12-31**.
+> Cutover steps: [garmin-oauth2-cutover.md](garmin-oauth2-cutover.md). Design
+> notes: [garmin-oauth2-migration-plan.md](garmin-oauth2-migration-plan.md).
+> Portal URLs: [garmin-portal-registration.md](garmin-portal-registration.md).
 
 ## Context
 

@@ -1,7 +1,7 @@
 # wearable-hub
 
 Register research subjects' wearables and ingest their data through provider APIs.
-Milestone 1 targets **Fitbit via the new Google Health API**, with **Garmin** to follow.
+Milestone 1 targets **Fitbit via the new Google Health API**. Garmin and Oura are in the tree.
 This replaces prior work built on the legacy Fitbit Web API, which Google sunsets in
 **September 2026**.
 
@@ -30,7 +30,7 @@ reviewing collected data.
 | Provider | Auth | Data delivery |
 |----------|------|---------------|
 | **Fitbit** (via Google Health API) | Google OAuth 2.0 + PKCE, refresh tokens | Subscriber endpoint + per-user subscriptions → webhooks |
-| **Garmin** (later) | OAuth **1.0a** (3-legged, HMAC-signed, no refresh) | Push webhooks (~16 POST endpoints) |
+| **Garmin** | OAuth **1.0a** by default (`GARMIN_AUTH_MODE=oauth1`). OAuth **2.0 + PKCE** and rotating refresh when set to `oauth2` (off until Garmin converts the portal app) | Push webhooks (~16 POST endpoints) |
 
 Garmin and Fitbit use genuinely different OAuth protocols, so each gets its own provider
 module — but they share one study/subject model, one webhook ingestion path, one DB, and
@@ -51,7 +51,7 @@ This is built in milestones (see [the implementation plan](#implementation-plan)
 3. **Data review + download — ✅ in console.** Daily + expandable intraday views, sleep stage
    detail, per-subject and whole-study JSON/CSV export. UMN-branded UI (maroon/gold, sidebar
    nav, dark mode) modeled on the chan_cras CRMS app.
-4. **Garmin provider (next)** — OAuth1a + push-webhook endpoints, reusing the `garminrec` patterns.
+4. **Garmin provider — shipped (OAuth 1.0a + push).** OAuth 2.0 PKCE is behind `GARMIN_AUTH_MODE` (default `oauth1`) until the portal app is converted. Cutover: [docs/garmin-oauth2-cutover.md](docs/garmin-oauth2-cutover.md).
 
 ## Key endpoints (Google Health API)
 
