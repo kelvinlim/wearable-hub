@@ -93,11 +93,15 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
     and a backfill/revoke cannot both spend the same single-use refresh token. `force` is
     accepted for callers that already decided the row was due; after the lock we still
     skip when a concurrent refresh has already moved the expiry out of the window.
+
+    Ending the lock uses `commit`, not `rollback`. `revoke_subject` marks every device
+    in one session and commits only after the loop; a rollback here would undo provider
+    revokes that already succeeded for the earlier devices.
     """
     account = _reload_locked(db, account)
     if not garmin.is_oauth2(account):
         token = decrypt(account.access_token)
-        db.rollback()  # release the row lock; nothing was changed
+        db.commit()  # release the row lock; keep the caller's other pending changes
         if not token:
             raise ValueError("Garmin account has no stored access token")
         return token
@@ -105,17 +109,17 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
         # Includes force=True: a concurrent refresh already moved this row out of the window.
         token = decrypt(account.access_token)
         if token:
-            db.rollback()
+            db.commit()
             return token
     if not account.refresh_token:
-        db.rollback()
+        db.commit()
         raise garmin.MissingRefreshTokenError("no refresh token on record")
     sent_ciphertext = account.refresh_token
     try:
         res = garmin.refresh(decrypt(sent_ciphertext))
     except garmin.GrantRevokedError:
         account_id = account.id
-        db.rollback()
+        db.commit()
         current = db.get(ProviderAccount, account_id) if account_id is not None else None
         rotated = _token_if_rotated(current, sent_ciphertext)
         if rotated:

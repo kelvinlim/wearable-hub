@@ -374,7 +374,9 @@ def _acct(db, **kw):
     subj = Subject(study_id=study.id, status="registered")
     db.add(subj)
     db.flush()
-    acct = ProviderAccount(subject_id=subj.id, provider="garmin", registered=True, **kw)
+    fields = {"provider": "garmin", "registered": True}
+    fields.update(kw)
+    acct = ProviderAccount(subject_id=subj.id, **fields)
     db.add(acct)
     db.commit()
     return acct
@@ -463,6 +465,43 @@ def test_missing_refresh_token_does_not_revoke(db, monkeypatch):
     assert acct.access_token == "still-here"
 
 
+def test_valid_token_does_not_undo_earlier_revokes(db, monkeypatch):
+    """revoke_subject marks each device, then commits once. A still-valid Garmin token
+    must not roll that back after the provider has already been told to disconnect."""
+    earlier = _acct(db, provider="fitbit_gh", access_token="fit-at", refresh_token="fit-rt")
+    garmin_acct = _acct(
+        db, access_token="g-at", refresh_token="g-rt",
+        token_expires_at=datetime.utcnow() + timedelta(hours=5),
+        raw_token_json={"oauth_version": 2}, provider_user_id="g1",
+    )
+    earlier.registered = False
+    earlier.access_token = None
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+    assert fresh_access_token(db, garmin_acct) == "g-at"
+    assert earlier.registered is False
+    assert earlier.access_token is None
+
+
+def test_invalid_grant_does_not_undo_earlier_revokes(db, monkeypatch):
+    earlier = _acct(db, provider="fitbit_gh", access_token="fit-at", refresh_token="fit-rt")
+    garmin_acct = _acct(
+        db, access_token="g-at", refresh_token="g-rt",
+        token_expires_at=datetime.utcnow() - timedelta(minutes=1),
+        raw_token_json={"oauth_version": 2}, provider_user_id="g2",
+    )
+    earlier.registered = False
+    earlier.access_token = None
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda _rt: (_ for _ in ()).throw(garmin.GrantRevokedError("gone")),
+    )
+    with pytest.raises(garmin.GrantRevokedError):
+        fresh_access_token(db, garmin_acct)
+    assert earlier.registered is False
+    assert earlier.access_token is None
+
+
 def test_lost_refresh_race_uses_the_winning_token(monkeypatch):
     acct = ProviderAccount(
         id=5, provider="garmin", registered=True, access_token="old-at", refresh_token="old-rt",
@@ -477,7 +516,8 @@ def test_lost_refresh_race_uses_the_winning_token(monkeypatch):
         def scalar(self, _stmt):
             return acct
 
-        def rollback(self):
+        def commit(self):
+            # Ending our transaction is what makes the other writer's token visible.
             acct.refresh_token = "winner-rt"
             acct.access_token = "winner-at"
 
@@ -485,8 +525,8 @@ def test_lost_refresh_race_uses_the_winning_token(monkeypatch):
             assert pk == 5
             return acct
 
-        def commit(self):
-            raise AssertionError("lost race must not commit")
+        def rollback(self):
+            raise AssertionError("must not roll back the caller's session")
 
     monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
 
