@@ -445,6 +445,82 @@ def test_fresh_token_skips_refresh_outside_skew_and_keeps_token_if_omitted(db, m
     assert acct.refresh_token == "rt"  # omitted refresh token does not wipe the stored one
 
 
+def test_missing_refresh_token_does_not_revoke(db, monkeypatch):
+    acct = _acct(
+        db, access_token="still-here", refresh_token=None,
+        token_expires_at=datetime.utcnow() - timedelta(minutes=1),
+        raw_token_json={"oauth_version": 2}, provider_user_id="u-bare",
+    )
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: (_ for _ in ()).throw(AssertionError("refresh")),
+    )
+    result = refresh_expiring_accounts(db)
+    assert result["revoked"] == 0
+    assert result["errors"] == 1
+    assert acct.registered is True
+    assert acct.access_token == "still-here"
+
+
+def test_lost_refresh_race_uses_the_winning_token(monkeypatch):
+    acct = ProviderAccount(
+        id=5, provider="garmin", registered=True, access_token="old-at", refresh_token="old-rt",
+        token_expires_at=datetime.utcnow() - timedelta(minutes=1),
+        raw_token_json={"oauth_version": 2},
+    )
+
+    class DB:
+        def get_bind(self):
+            return type("B", (), {"dialect": type("D", (), {"name": "mysql"})()})()
+
+        def scalar(self, _stmt):
+            return acct
+
+        def rollback(self):
+            acct.refresh_token = "winner-rt"
+            acct.access_token = "winner-at"
+
+        def get(self, _model, pk):
+            assert pk == 5
+            return acct
+
+        def commit(self):
+            raise AssertionError("lost race must not commit")
+
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+
+    def refresh(_rt):
+        raise garmin.GrantRevokedError("spent by the other caller")
+
+    monkeypatch.setattr("app.garmin_tokens.garmin.refresh", refresh)
+    assert fresh_access_token(DB(), acct, force=True) == "winner-at"
+    assert acct.registered is True
+
+
+def test_exchange_code_refuses_missing_refresh_token(monkeypatch):
+    _use(monkeypatch)
+
+    def post(url, data=None, timeout=None):
+        return _http(200, json={"access_token": "at", "expires_in": 60})
+
+    monkeypatch.setattr(garmin.httpx, "post", post)
+    with pytest.raises(ValueError, match="refresh_token"):
+        garmin.exchange_code("auth-code", "verifier")
+
+
+def test_token_exchange_refuses_missing_refresh_token(monkeypatch):
+    _use(monkeypatch)
+
+    class Sess:
+        def post(self, url, timeout=None):
+            return _http(200, json={"access_token": "at", "expires_in": 60})
+
+    monkeypatch.setattr(garmin, "_user_session", lambda u, s: Sess())
+    with pytest.raises(ValueError, match="refresh_token"):
+        garmin.exchange_oauth1_token("uat", "sec")
+
+
 def test_needs_refresh_honors_refresh_token_expiry_bookkeeping():
     soon = (datetime.utcnow() + timedelta(hours=1)).isoformat(timespec="seconds")
     acct = ProviderAccount(
@@ -644,7 +720,7 @@ def test_enroll_start_respects_auth_mode(client, monkeypatch):
 def test_callback_routes_garmin_code_state_and_keeps_oauth1(client, monkeypatch):
     c, Session = client
     s = Session()
-    g = _seed(s, state="g-state", code_verifier="pkce-ver")
+    g = _seed(s, state="g-state", code_verifier="pkce-ver", provider_user_id="keep-me")
     fit = _seed(s, provider="fitbit_gh", state="google-state", code_verifier="cv")
     _seed(s, provider="oura", state="oura-state")
     g_id, fit_id = g.id, fit.id
@@ -660,7 +736,7 @@ def test_callback_routes_garmin_code_state_and_keeps_oauth1(client, monkeypatch)
         lambda code, verifier: TokenResult(
             access_token="gat", refresh_token="grt",
             expires_at=datetime.utcnow() + timedelta(hours=12),
-            scope=None, provider_user_id="gid",
+            scope=None, provider_user_id=None,
             raw={"access_token": "gat", "refresh_token": "grt", "expires_in": 43200, "oauth_version": 2,
                  "permissions": {"unparsed": True}},
         ),
@@ -680,7 +756,7 @@ def test_callback_routes_garmin_code_state_and_keeps_oauth1(client, monkeypatch)
     acct = s.get(ProviderAccount, g_id)
     assert acct.registered is True
     assert acct.access_token == "gat" and acct.refresh_token == "grt"
-    assert acct.provider_user_id == "gid"
+    assert acct.provider_user_id == "keep-me"
     assert acct.token_expires_at is not None
     assert acct.raw_token_json["oauth_version"] == 2
     assert acct.raw_token_json["permissions"] == {"unparsed": True}

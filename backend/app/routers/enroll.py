@@ -240,7 +240,9 @@ def _garmin_oauth1_callback(db: Session, oauth_token: str, oauth_verifier: str) 
     acct.refresh_token = encrypt(result.refresh_token) if result.refresh_token else None  # token secret
     acct.token_expires_at = None  # OAuth1 tokens don't expire
     acct.scope = result.scope
-    acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
+    # A failed user-id lookup must not wipe an id already stored from an earlier enroll.
+    if result.provider_user_id:
+        acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
     acct.raw_token_json = result.raw  # includes oauth_version = 1
     acct.registered = True
     acct.state = None
@@ -264,7 +266,9 @@ def _garmin_oauth2_callback(db: Session, acct: ProviderAccount, code: str) -> HT
     acct.refresh_token = encrypt(result.refresh_token) if result.refresh_token else None
     acct.token_expires_at = result.expires_at
     acct.scope = result.scope
-    acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
+    # A failed user-id lookup must not wipe an id already stored (re-consent).
+    if result.provider_user_id:
+        acct.provider_user_id = result.provider_user_id  # Garmin userId (webhook identity key)
     acct.raw_token_json = result.raw  # oauth_version = 2; permissions if the GET succeeded
     acct.registered = True
     acct.state = None

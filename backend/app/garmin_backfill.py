@@ -80,6 +80,10 @@ def backfill_account(
             bearer = False
             if not uat or not secret:
                 raise ValueError("Garmin account has no stored access token/secret")
+    except garmin.MissingRefreshTokenError as exc:
+        # The access token may still be good. Do not unregister the account.
+        log.error("Garmin backfill skipped; account %s has no refresh token: %s", account.id, exc)
+        return [{"error": str(exc)}]
     except garmin.GrantRevokedError as exc:
         log.info("Garmin backfill skipped; grant revoked for account %s: %s", account.id, exc)
         if db is not None:

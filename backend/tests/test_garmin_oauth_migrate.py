@@ -197,11 +197,48 @@ def test_exchange_paces_and_isolates_failures(db, monkeypatch):
     assert bad.access_token == "bad" and bad.refresh_token == "sec-bad"
     assert migrate.garmin.is_oauth2(bad) is False
 
-    # Re-run is a no-op for the exchanged row and retries the failed one only.
-    calls.clear()
-    sleeps.clear()
-    report2 = migrate.exchange_accounts(db, dry_run=True)
-    assert report2["would_exchange"] == [bad.id]
+def test_exchange_without_refresh_token_leaves_oauth1(db, monkeypatch):
+    _identity(monkeypatch)
+    acct = _acct(
+        db, provider_user_id="u-ok", access_token="uat-ok", refresh_token="sec-ok",
+        raw_token_json={"oauth_version": 1},
+    )
+    monkeypatch.setattr(migrate.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        migrate.garmin, "exchange_oauth1_token",
+        lambda uat, secret: TokenResult(
+            access_token="new-at", refresh_token=None,
+            expires_at=datetime.utcnow() + timedelta(hours=1),
+            scope=None, provider_user_id=None,
+            raw={"access_token": "new-at", "oauth_version": 2},
+        ),
+    )
+    report = migrate.exchange_accounts(db, dry_run=False)
+    assert report["exchanged"] == []
+    assert report["failed"][0]["account_id"] == acct.id
+    assert "refresh_token" in report["failed"][0]["error"]
+    assert acct.access_token == "uat-ok" and acct.refresh_token == "sec-ok"
+    assert migrate.garmin.is_oauth2(acct) is False
+
+
+def test_exchange_rerun_skips_oauth2(db, monkeypatch):
+    _identity(monkeypatch)
+    ok = _acct(
+        db, provider_user_id="u-ok", access_token="new-uat-ok", refresh_token="nrt-uat-ok",
+        token_expires_at=datetime.utcnow() + timedelta(hours=1),
+        raw_token_json={"oauth_version": 2},
+    )
+    bad = _acct(
+        db, provider_user_id="u-bad", access_token="bad", refresh_token="sec-bad",
+        raw_token_json={"oauth_version": 1},
+    )
+    monkeypatch.setattr(
+        migrate.garmin, "exchange_oauth1_token",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry-run")),
+    )
+    report = migrate.exchange_accounts(db, dry_run=True)
+    assert report["would_exchange"] == [bad.id]
+    assert ok.raw_token_json["oauth_version"] == 2
 
 
 def test_cli_exit_codes(monkeypatch, capsys):

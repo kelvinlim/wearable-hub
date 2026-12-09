@@ -59,26 +59,72 @@ def needs_refresh(account: ProviderAccount, *, now: datetime | None = None) -> b
     return False
 
 
+def _reload_locked(db: Session, account: ProviderAccount) -> ProviderAccount:
+    """Re-read the row, locking it on MariaDB/MySQL so two refreshers cannot both rotate.
+
+    SQLite (tests) has no row lock; the invalid_grant handler below still refuses to
+    revoke when another writer has already stored a new refresh token.
+    """
+    if account.id is None:
+        return account
+    stmt = select(ProviderAccount).where(ProviderAccount.id == account.id)
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    row = db.scalar(stmt)
+    return row or account
+
+
+def _token_if_rotated(current: ProviderAccount | None, sent_ciphertext: str | None) -> str | None:
+    """Access token stored by a refresh that won the race, if the row moved on."""
+    if current is None or not current.registered or not current.refresh_token:
+        return None
+    if current.refresh_token == sent_ciphertext:
+        return None
+    return decrypt(current.access_token)
+
+
 def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = False) -> str:
     """Return a usable access token.
 
     OAuth1: the stored UAT (nothing to refresh). OAuth2: the stored access token when it
     is outside the skew window, otherwise refresh, persist the rotated pair, and commit
-    before returning. `force=True` refreshes even if the access token is still fresh
-    (the scheduler uses this after `needs_refresh` has already decided).
+    before returning. The row is locked on MySQL/MariaDB for the refresh so the scheduler
+    and a backfill/revoke cannot both spend the same single-use refresh token. `force` is
+    accepted for callers that already decided the row was due; after the lock we still
+    skip when a concurrent refresh has already moved the expiry out of the window.
     """
+    account = _reload_locked(db, account)
     if not garmin.is_oauth2(account):
         token = decrypt(account.access_token)
+        db.rollback()  # release the row lock; nothing was changed
         if not token:
             raise ValueError("Garmin account has no stored access token")
         return token
-    if not force and not needs_refresh(account):
+    if not needs_refresh(account):
+        # Includes force=True: a concurrent refresh already moved this row out of the window.
         token = decrypt(account.access_token)
         if token:
+            db.rollback()
             return token
     if not account.refresh_token:
-        raise garmin.GrantRevokedError("no refresh token on record")
-    res = garmin.refresh(decrypt(account.refresh_token))
+        db.rollback()
+        raise garmin.MissingRefreshTokenError("no refresh token on record")
+    sent_ciphertext = account.refresh_token
+    try:
+        res = garmin.refresh(decrypt(sent_ciphertext))
+    except garmin.GrantRevokedError:
+        account_id = account.id
+        db.rollback()
+        current = db.get(ProviderAccount, account_id) if account_id is not None else None
+        rotated = _token_if_rotated(current, sent_ciphertext)
+        if rotated:
+            log.info(
+                "Garmin refresh for account %s lost a rotation race; using the stored token",
+                account_id,
+            )
+            return rotated
+        raise
     account.access_token = encrypt(res.access_token)
     if res.refresh_token:
         account.refresh_token = encrypt(res.refresh_token)
@@ -131,6 +177,10 @@ def refresh_expiring_accounts(db: Session) -> dict:
         try:
             fresh_access_token(db, acct, force=True)
             refreshed += 1
+        except garmin.MissingRefreshTokenError as exc:
+            # Not a dead grant. Leave the access token in place for a later backfill.
+            log.error("Garmin account %s has no refresh token; not revoking: %s", acct.id, exc)
+            errors += 1
         except garmin.GrantRevokedError as exc:
             log.info("Garmin refresh revoked account %s: %s", acct.id, exc)
             mark_revoked(db, acct)

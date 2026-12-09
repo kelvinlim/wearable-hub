@@ -59,6 +59,15 @@ class GrantRevokedError(RuntimeError):
     """The user's OAuth grant is no longer valid (revoked, or refresh returned invalid_grant)."""
 
 
+class MissingRefreshTokenError(RuntimeError):
+    """An OAuth2 row has no refresh token stored.
+
+    This is not proof the grant is dead. Callers must not `mark_revoked` — that would
+    delete a still-usable access token. Enroll and token-exchange refuse to stamp
+    `oauth_version` 2 unless a refresh token was returned.
+    """
+
+
 # --- mode + version -------------------------------------------------------------
 
 def auth_mode() -> str:
@@ -277,6 +286,10 @@ def exchange_code(code: str, code_verifier: str) -> TokenResult:
             "redirect_uri": s.garmin_oauth_redirect_uri,
         }
     )
+    # A first issue without a refresh token must not become an OAuth2 row: the next
+    # refresh would have nothing to rotate and callers would treat that as revocation.
+    if not token.get("refresh_token"):
+        raise ValueError("Garmin authorization response omitted refresh_token")
     result = _oauth2_result(token)
     try:
         result.provider_user_id = fetch_user_id_bearer(result.access_token)
@@ -390,6 +403,13 @@ def exchange_oauth1_token(uat: str, token_secret: str) -> TokenResult:
         raise RuntimeError("token-exchange response was not JSON") from exc
     log.info("Garmin token-exchange HTTP 200; top-level keys=%s", _response_keys(resp))
     parsed = parse_token_exchange_body(body)
+    # Do not replace the OAuth1 UAT/secret unless we received an OAuth2 refresh token.
+    # Stamping oauth_version 2 while leaving the HMAC secret in refresh_token makes the
+    # next refresh send that secret and then revoke the row on invalid_grant.
+    if not parsed.get("refresh_token"):
+        raise ValueError(
+            "token-exchange response omitted refresh_token; OAuth1 tokens were not replaced"
+        )
     result = _oauth2_result(parsed)
     result.raw = dict(result.raw)
     result.raw["token_exchange"] = True

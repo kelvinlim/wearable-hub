@@ -150,9 +150,12 @@ def _oauth1_snapshot(account: ProviderAccount, uat: str, secret: str) -> dict:
 
 
 def _apply_exchanged(account: ProviderAccount, result, oauth1_raw: dict) -> None:
+    if not result.refresh_token:
+        raise ValueError(
+            "token-exchange response omitted refresh_token; OAuth1 tokens were not replaced"
+        )
     account.access_token = encrypt(result.access_token)
-    if result.refresh_token:
-        account.refresh_token = encrypt(result.refresh_token)
+    account.refresh_token = encrypt(result.refresh_token)
     account.token_expires_at = result.expires_at
     if result.provider_user_id and not account.provider_user_id:
         account.provider_user_id = str(result.provider_user_id)
