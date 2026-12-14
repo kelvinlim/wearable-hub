@@ -4,6 +4,17 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [0.9.10] — 2026-12-14
+
+### Added
+
+- **Users Guide** in the sidebar, for every signed-in researcher. The guide is
+  markdown (`frontend/docs/USER_GUIDE.md`) with a contents list of heading links,
+  rendered in the console in light and dark mode. It covers how studies, staff,
+  subjects, and wearable connections fit together, signing in, enrollment
+  (including what the participant sees), sync status, export, admin and member
+  roles, what a superuser can do, and troubleshooting that matches the console.
+
 ## [0.9.9] — 2026-11-28
 
 ### Fixed
