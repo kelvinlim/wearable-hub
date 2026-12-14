@@ -8,6 +8,7 @@ import SubjectsView from "./views/SubjectsView";
 import ResearchersView from "./views/ResearchersView";
 import CredentialSetsView from "./views/CredentialSetsView";
 import AboutView from "./views/AboutView";
+import GuideView from "./views/GuideView";
 
 export default function App() {
   const [me, setMe] = useState(undefined); // undefined=loading, null=logged out
@@ -106,6 +107,7 @@ export default function App() {
       {view === "researchers" && me.is_superuser && <ResearchersView guard={guard} />}
       {view === "projects" && me.is_superuser && <CredentialSetsView guard={guard} />}
       {view === "about" && <AboutView me={me} />}
+      {view === "guide" && <GuideView />}
 
       {error && (
         <div className="fixed bottom-4 right-4 z-50 flex max-w-md items-start gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 shadow-lg dark:border-red-900 dark:bg-red-950 dark:text-red-200">
