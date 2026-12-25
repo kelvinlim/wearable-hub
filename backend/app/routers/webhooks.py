@@ -29,7 +29,7 @@ from app import consolidation, garmin_ingest, oura_ingest
 from app.accounts import mark_revoked
 from app.config import get_settings
 from app.crypto import decrypt
-from app.db import get_db
+from app.db import get_webhook_db
 from app.models import GoogleCredentialSet, HealthData, ProviderAccount
 from app.providers import fitbit_gh, garmin, oura
 
@@ -128,56 +128,59 @@ def _resolve_account(db: Session, hid: str, set_id: int | None = None) -> "Provi
 
 @router.post("/google-health")
 async def google_health(
-    request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
+    request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_webhook_db)
 ) -> Response:
     """Receive a Google Health notification or verification probe.
 
     Returns 401 on bad/missing auth; 200 otherwise (even on internal processing error).
+    Records the notification and marks dirty days on the request session, then releases
+    that connection before the background drain so a webhook burst cannot pin the pool.
     """
     raw = await request.body()
-
-    # Auth gate first — also satisfies the registration-time unauthorized probe. The matching
-    # secret tells us which project (credential set) this came from, scoping account resolution.
-    authorized, set_id = _authorized(request, db)
-    if not authorized:
-        return Response(status_code=401)
+    drain = False
 
     try:
-        body = json.loads(raw) if raw else {}
-    except ValueError:
-        body = {"_unparsed": raw.decode("utf-8", "replace")}
+        # Auth gate first — also satisfies the registration-time unauthorized probe. The matching
+        # secret tells us which project (credential set) this came from, scoping account resolution.
+        authorized, set_id = _authorized(request, db)
+        if not authorized:
+            return Response(status_code=401)
 
-    # Verification handshake: don't land it, just 200 the authorized probe.
-    if isinstance(body, dict) and body.get("type") == "verification":
-        log.info("Webhook verification probe received; acking 200")
-        return Response(status_code=200)
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {"_unparsed": raw.decode("utf-8", "replace")}
 
-    # Inbound deregistration (BEST-EFFORT — shape unverified). Google's docs don't define an
-    # account-level revocation webhook ("notifications simply stop" on consent withdrawal), so
-    # we don't know the exact payload. Real data notifications are JSON *arrays*; only a dict
-    # body carrying a deletion/deregistration signal triggers this, so it can't misfire on
-    # normal data. We log loudly to capture the real shape if one ever arrives.
-    if isinstance(body, dict):
-        ntype = str(body.get("notificationType") or "").upper()
-        if any(tok in ntype for tok in ("DELET", "DEREG", "REVOK")):
-            log.warning("Inbound deregistration-like notification (verify shape): %s", body)
-            hid = body.get("healthUserId") or body.get("userId")
-            if hid:
-                acct = db.scalar(
-                    select(ProviderAccount).where(
-                        ProviderAccount.provider == fitbit_gh.NAME,
-                        ProviderAccount.health_user_id == str(hid),
-                    )
-                )
-                if acct:
-                    mark_revoked(db, acct)
-                    db.commit()
+        # Verification handshake: don't land it, just 200 the authorized probe.
+        if isinstance(body, dict) and body.get("type") == "verification":
+            log.info("Webhook verification probe received; acking 200")
             return Response(status_code=200)
 
-    # Notification processing — never let an error reach Google (keeps the sub alive).
-    # Verified shape: the body is a JSON ARRAY of {"data": {...}} items (we also accept a lone
-    # dict). Land one health_data row per item; link by healthUserId (cached per request).
-    try:
+        # Inbound deregistration (BEST-EFFORT — shape unverified). Google's docs don't define an
+        # account-level revocation webhook ("notifications simply stop" on consent withdrawal), so
+        # we don't know the exact payload. Real data notifications are JSON *arrays*; only a dict
+        # body carrying a deletion/deregistration signal triggers this, so it can't misfire on
+        # normal data. We log loudly to capture the real shape if one ever arrives.
+        if isinstance(body, dict):
+            ntype = str(body.get("notificationType") or "").upper()
+            if any(tok in ntype for tok in ("DELET", "DEREG", "REVOK")):
+                log.warning("Inbound deregistration-like notification (verify shape): %s", body)
+                hid = body.get("healthUserId") or body.get("userId")
+                if hid:
+                    acct = db.scalar(
+                        select(ProviderAccount).where(
+                            ProviderAccount.provider == fitbit_gh.NAME,
+                            ProviderAccount.health_user_id == str(hid),
+                        )
+                    )
+                    if acct:
+                        mark_revoked(db, acct)
+                        db.commit()
+                return Response(status_code=200)
+
+        # Notification processing — never let an error reach Google (keeps the sub alive).
+        # Verified shape: the body is a JSON ARRAY of {"data": {...}} items (we also accept a lone
+        # dict). Land one health_data row per item; link by healthUserId (cached per request).
         if isinstance(body, list):
             items = body
         elif isinstance(body, dict) and isinstance(body.get("data"), dict):
@@ -224,17 +227,24 @@ async def google_health(
         for account_id, dates in dirty.items():
             if dates:
                 consolidation.mark_dirty(db, account_id, dates)
-        if any(dates for dates in dirty.values()):
-            background_tasks.add_task(consolidation.run_due_background)
+        drain = any(dates for dates in dirty.values())
     except Exception:  # noqa: BLE001 — never let an error reach the provider
         log.exception("Error processing Google Health webhook; returning 200 regardless")
-        db.rollback()
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
 
+    if drain:
+        db.close()
+        background_tasks.add_task(consolidation.run_due_background)
     return Response(status_code=200)
 
 
 @router.post("/garmin/{datatype}")
-async def garmin_push(datatype: str, request: Request, db: Session = Depends(get_db)) -> Response:
+async def garmin_push(
+    datatype: str, request: Request, db: Session = Depends(get_webhook_db)
+) -> Response:
     """Receive a Garmin push for one summary type. Always 200 (even on error) so Garmin keeps
     the subscription alive.
 
@@ -314,7 +324,7 @@ def _resolve_oura_account(db: Session, user_id: str) -> "ProviderAccount | None"
 
 @router.post("/oura")
 async def oura_event(
-    request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
+    request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_webhook_db)
 ) -> Response:
     """Receive an Oura webhook event: {event_type, data_type, object_id, event_time, user_id}.
 
@@ -327,12 +337,13 @@ async def oura_event(
     if not oura.verify_signature(raw, request.headers.get("x-oura-signature")):
         return Response(status_code=401)
 
+    drain = False
     try:
-        body = json.loads(raw) if raw else {}
-    except ValueError:
-        body = {"_unparsed": raw.decode("utf-8", "replace")}
+        try:
+            body = json.loads(raw) if raw else {}
+        except ValueError:
+            body = {"_unparsed": raw.decode("utf-8", "replace")}
 
-    try:
         items = body if isinstance(body, list) else [body]
         dirty: dict[int, set] = {}
         for item in items:
@@ -360,12 +371,17 @@ async def oura_event(
         for account_id, dates in dirty.items():
             if dates:
                 consolidation.mark_dirty(db, account_id, dates)
-        if any(dates for dates in dirty.values()):
-            background_tasks.add_task(consolidation.run_due_background)
+        drain = any(dates for dates in dirty.values())
     except Exception:  # noqa: BLE001 — never let an error reach the provider
         log.exception("Error processing Oura webhook; returning 200 regardless")
-        db.rollback()
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
 
+    if drain:
+        db.close()
+        background_tasks.add_task(consolidation.run_due_background)
     return Response(status_code=200)
 
 

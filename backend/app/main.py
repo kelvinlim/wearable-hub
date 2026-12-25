@@ -3,8 +3,9 @@
 import logging
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy import text
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.config import get_settings
 from app.db import engine
@@ -23,6 +24,32 @@ app.include_router(public.router)
 app.include_router(webhooks.router)
 
 
+def _is_webhook_path(path: str) -> bool:
+    return path == "/webhooks" or path.startswith("/webhooks/")
+
+
+@app.exception_handler(PoolTimeoutError)
+async def pool_timeout_handler(request: Request, exc: PoolTimeoutError) -> Response:
+    """Webhook deliveries must not 500 when the pool is busy — Google can disable the sub.
+
+    The notification may not have been recorded; the nightly safety-net re-pulls recent
+    days. Other routes keep a 503 so callers can retry.
+    """
+    error_id = new_error_id()
+    log.error(
+        "db pool timeout error_id=%s method=%s path=%s",
+        error_id,
+        request.method,
+        request.url.path,
+    )
+    if _is_webhook_path(request.url.path):
+        return Response(status_code=200)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": {"message": "Database is busy. Retry shortly.", "error_id": error_id}},
+    )
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Safety net: never return a bare 'Internal Server Error' without a log-correlatable ref.
@@ -37,6 +64,8 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
         request.method,
         request.url.path,
     )
+    if _is_webhook_path(request.url.path):
+        return Response(status_code=200)
     return JSONResponse(status_code=500, content={"detail": unexpected_detail(error_id)})
 
 

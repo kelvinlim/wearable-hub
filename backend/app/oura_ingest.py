@@ -26,6 +26,7 @@ from app.consolidation import (
     _outside_collection_window,
     _replace_points_for_day,
     _subject_is_archived,
+    run_with_lock_retry,
 )
 from app.crypto import decrypt, encrypt
 from app.dailywrite import upsert_daily, upsert_point
@@ -316,7 +317,7 @@ def consolidate_day(db: Session, account: ProviderAccount, d: date) -> Consolida
     """Pull + aggregate one Oura subject-day into `daily_health` (+ intraday points).
     Idempotent; same state machine and collection-window semantics as the Google path."""
     with account_consolidation_lock(db, account.id):
-        return _consolidate_day_locked(db, account, d)
+        return run_with_lock_retry(db, account, d, _consolidate_day_locked)
 
 
 def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> ConsolidationState:

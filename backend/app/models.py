@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -279,6 +280,10 @@ class HealthDataPoint(Base):
     __tablename__ = "health_data_points"
     __table_args__ = (
         UniqueConstraint("provider_account_id", "datatype", "point_key", name="uq_hdp_acct_dt_key"),
+        # Day rewrite deletes by (account, datatype, local_date). Without this composite
+        # index MariaDB can scan the single-column local_date/datatype indexes and gap-lock
+        # other accounts' rows under REPEATABLE READ.
+        Index("ix_hdp_acct_dt_date", "provider_account_id", "datatype", "local_date"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

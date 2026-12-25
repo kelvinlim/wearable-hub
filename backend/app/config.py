@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     # --- App ---
     app_name: str = "Wearable Hub"
-    app_version: str = "0.9.12"  # keep in sync with backend/pyproject.toml + frontend/package.json
+    app_version: str = "0.9.13"  # keep in sync with backend/pyproject.toml + frontend/package.json
     environment: str = "dev"  # dev | prod
 
     # Public URL path prefix the app is served under on the host (e.g. "/wearable" on lnpitask,
@@ -148,6 +148,15 @@ class Settings(BaseSettings):
     # Also drain the pending dirty-day queue every N minutes (catches missed real-time tasks);
     # set 0 to disable.
     consolidation_drain_interval_minutes: int = 5
+    # Max concurrent webhook-triggered drains in this process. Each drain holds a
+    # session plus a GET_LOCK connection; unbounded BackgroundTasks exhausted the
+    # backend pool (size 5 + overflow 10). Extra webhook drains coalesce and run
+    # after an in-flight drain finishes. Scheduler/nightly drains are separate
+    # processes and are not gated by this cap.
+    webhook_drain_concurrency: int = 1
+    # Attempts for one claimed account-day after MariaDB deadlock (1213) or
+    # lock-wait timeout (1205). Status stays `running` until retries are exhausted.
+    consolidate_lock_retry_attempts: int = 3
     # Intraday heart-rate (opt-in per study) is downsampled to N-minute bucket averages before
     # storage (raw HR is 1000+ samples/day). Set 0 to store raw samples (heavy).
     hr_downsample_minutes: int = 5

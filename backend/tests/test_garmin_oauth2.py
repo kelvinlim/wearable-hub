@@ -771,6 +771,9 @@ def client(monkeypatch):
             s.close()
 
     app.dependency_overrides[get_db] = _db
+    from app.db import get_webhook_db
+
+    app.dependency_overrides[get_webhook_db] = _db
     monkeypatch.setattr("app.routers.enroll.encrypt", lambda v: v)
     yield TestClient(app), TestingSession
     app.dependency_overrides.clear()
