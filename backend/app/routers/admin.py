@@ -12,11 +12,19 @@ from datetime import date, datetime, timedelta
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Response
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from app import consolidation, garmin_backfill, garmin_ingest, garmin_oauth_migrate, oura_ingest
+from app import (
+    consolidation,
+    coverage,
+    garmin_backfill,
+    garmin_ingest,
+    garmin_oauth_migrate,
+    oura_ingest,
+    pull_errors,
+)
 from app.accounts import revoke_account
 from app.config import get_settings
 from app.crypto import decrypt, encrypt
@@ -150,12 +158,17 @@ def update_study(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Study:
-    """Update study settings (e.g. opt in to intraday heart-rate). Study admin or superuser.
+    """Update study settings (name, PI/IRB, intraday opt-ins). Study admin or superuser.
     `provider` is intentionally not updatable here — it's fixed at creation (StudyUpdate omits it)."""
     study = db.get(Study, study_id)
     if study is None:
         raise HTTPException(status_code=404, detail="Study not found")
     assert_study_admin(db, user, study_id)
+    if payload.name is not None:
+        name = payload.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="name must not be empty")
+        study.name = name
     if payload.ingest_intraday_hr is not None:
         study.ingest_intraday_hr = payload.ingest_intraday_hr
     if payload.ingest_intraday_hrv is not None:
@@ -1093,7 +1106,13 @@ def consolidate_subject(
     user: User = Depends(get_current_user),
 ) -> dict:
     """On-demand: (re)build daily_health for a subject over [start, end] by pulling from the
-    provider. Used for backfilling history and verification. Idempotent per day. Study-admin."""
+    provider. Used for backfilling history and verification. Idempotent per day. Study-admin.
+
+    Unexpected exceptions abort the request with a structured `detail` (failed local date,
+    already-saved days in this request, classified reason, guidance, `error_id`). The full
+    traceback stays in server logs under that `error_id` — never tokens, upstream bodies, PHI,
+    or stack traces in the response. Returned per-day `status=error` (e.g. revoked grant) is
+    not an abort; those days are listed and the loop continues."""
     if end < start:
         raise HTTPException(status_code=400, detail="end must be >= start")
     if (end - start).days > 120:
@@ -1116,12 +1135,9 @@ def consolidate_subject(
     consolidate = (
         oura_ingest.consolidate_day if acct.provider == oura.NAME else consolidation.consolidate_day
     )
-    days = []
-    d = start
-    while d <= end:
-        state = consolidate(db, acct, d)
-        days.append({"date": d.isoformat(), "status": state.status, "detail": state.detail})
-        d += timedelta(days=1)
+    days = pull_errors.run_on_demand_range(
+        db, acct, start, end, consolidate, subject_id=subject_id
+    )
     return {"subject_id": subject_id, "provider_account_id": acct.id, "days": days}
 
 
@@ -1314,10 +1330,11 @@ def _devices_for_account(db: Session, account_id: int) -> list[dict]:
 def list_devices(
     subject_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> list[dict]:
-    """A subject's paired devices (latest snapshot: battery, last sync, model). Study view.
+    """A subject's currently paired devices (latest snapshot: battery, last sync, model).
 
-    Snapshots are refreshed during consolidation of a recent day; battery/sync reflect the last
-    such pull (`updated_at`). Empty if the subject's grant lacks the settings.readonly scope."""
+    Snapshots are replaced during consolidation of a recent day with whatever Google currently
+    reports as paired; battery/sync reflect the last such pull (`updated_at`). Empty if the
+    subject's grant lacks the settings.readonly scope."""
     assert_study_view(db, user, study_id_for_subject(db, subject_id))
     accounts = _subject_accounts(db, subject_id)
     out: list[dict] = []
@@ -1471,6 +1488,44 @@ def _refuse_if_archived_for_sync(db: Session, subject_id: int) -> None:
             status_code=409,
             detail="Subject is archived — unarchive before pulling or requesting a backfill.",
         )
+
+
+@router.get("/studies/{study_id}/coverage")
+def study_coverage(
+    study_id: int,
+    span: Annotated[str, Query(alias="range")] = "7d",
+    start: date | None = None,
+    end: date | None = None,
+    include_archived: bool = False,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """Monday–Sunday coverage calendar for every participant in a study.
+
+    ``range`` is ``7d`` (default), ``all``, ``custom`` (requires ``start`` and
+    ``end``), or ``full``. ``full`` is one sliceable calendar: every stored day
+    plus the last-7 window, with ``all_start`` / ``all_end`` / ``enrolled_on`` so
+    a client can derive last-7 and custom views (dimmed Monday–Sunday padding,
+    on-screen totals) without another query. ``to_date`` does not depend on the
+    slice.     Archived participants are omitted unless ``include_archived``. ``registered``
+    is the same linked flag as the subjects list (any provider account linked).
+    Heart rate, steps, and sleep are scored separately; ``on_screen`` / ``to_date``
+    count sufficient days over expected days. Study view.
+    """
+    if db.get(Study, study_id) is None:
+        raise HTTPException(status_code=404, detail="Study not found")
+    assert_study_view(db, user, study_id)
+    try:
+        return coverage.build_study_coverage(
+            db,
+            study_id,
+            span=span,
+            custom_start=start,
+            custom_end=end,
+            include_archived=include_archived,
+        )
+    except coverage.CoverageQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/studies/{study_id}/subjects", response_model=list[SubjectStatusOut])

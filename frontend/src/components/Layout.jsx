@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Activity,
   BookOpen,
+  BookMarked,
   Users,
   ShieldCheck,
   KeyRound,
@@ -21,6 +22,7 @@ const TITLES = {
   researchers: "Research staff",
   projects: "Google projects",
   about: "About",
+  guide: "Users Guide",
 };
 
 export default function Layout(props) {
@@ -56,6 +58,7 @@ function LayoutChrome({
         ]
       : []),
     { id: "about", name: "About", icon: Info },
+    { id: "guide", name: "Users Guide", icon: BookMarked },
   ];
   const showStudyPicker = currentView === "studies" || currentView === "subjects";
   const role = me?.is_superuser ? "Superuser" : "Researcher";

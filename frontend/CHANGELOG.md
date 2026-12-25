@@ -9,8 +9,10 @@ milestone progress rather than released versions.
 ### Added
 
 - **Garmin OAuth 2.0 (PKCE), gated by `GARMIN_AUTH_MODE`.** The default stays `oauth1`,
-  so enroll, push, backfill, and deregister are unchanged until Garmin converts the
-  portal app. `oauth2` adds PKCE enroll (`oauth2Confirm`), rotating refresh committed
+  so enroll, push, backfill, and deregister are unchanged until that setting is flipped.
+  Garmin converted the portal app on 2026-12-09: existing OAuth1 tokens keep working,
+  new users must use OAuth2, and the User Access Token no longer appears in PING/PUSH
+  notifications. `oauth2` adds PKCE enroll (`oauth2Confirm`), rotating refresh committed
   before the next Garmin call, a scheduler sweep for idle push accounts, and Bearer
   calls on rows whose `raw_token_json.oauth_version` is 2 (OAuth1 rows keep HMAC, so
   mixed accounts work during the 30-day overlap). `python -m app.garmin_oauth_migrate`
@@ -25,6 +27,171 @@ milestone progress rather than released versions.
 - **`GARMIN_OAUTH_REDIRECT_URI` default** is
   `https://lnpitask.umn.edu/wearable/enroll/callback`, matching `.env.sample` and the
   portal registration doc. Set the env var explicitly in production.
+
+## [0.9.10] — 2026-12-14
+
+### Added
+
+- **Users Guide** in the sidebar, for every signed-in researcher. The guide is
+  markdown (`frontend/docs/USER_GUIDE.md`) with a contents list of heading links,
+  rendered in the console in light and dark mode. It covers how studies, staff,
+  subjects, and wearable connections fit together, signing in, enrollment
+  (including what the participant sees), sync status, export, admin and member
+  roles, what a superuser can do, and troubleshooting that matches the console.
+
+## [0.9.9] — 2026-11-28
+
+### Fixed
+
+- **Dark-mode study menu stays readable.** The STUDY pull-down on Subjects (List and
+  Coverage share it) opened a light menu while option text inherited the light dark-mode
+  color, so the placeholder and unselected studies washed out. The highlighted row was the
+  only one with enough contrast. Native selects now paint the open menu for the active
+  theme: option text, hover, the selected row, disabled options, and the placeholder.
+  The closed control stays readable in dark mode and light mode. The same rules cover the
+  other console selects that use the shared field styles (device, Google project, export
+  format, research-staff picker, and role).
+
+## [0.9.8] — 2026-11-25
+
+### Changed
+
+- **Coverage uses the Subjects list filters.** Show registered and Show archived are the same
+  checkboxes and the same `localStorage` keys (`wh-show-registered`, `wh-show-archived`) on List
+  and Coverage. Show archived still asks the server to include archived participants. Show
+  registered still keeps only linked participants, now applied to the coverage calendar in the
+  browser. The in-memory coverage cache stays one full calendar per study and archived setting,
+  so toggling Show registered does not refetch.
+- **Day view leads with sleep.** Stacked panels are sleep, then heart rate, then steps, then any
+  other series stored that day. Hover units, the bedtime-to-wake sleep axis, and the collapsed
+  tables are unchanged.
+
+## [0.9.7] — 2026-11-24
+
+### Changed
+
+- **Coverage day view is stacked.** Opening a calendar day shows heart rate, steps, and sleep
+  together (each with its own y-axis; empty series stay visible), then any other datatype stored
+  that day. Heart rate, steps, and the other midnight-to-midnight series share an x-axis. Sleep
+  keeps a bedtime-to-wake axis so the previous evening is not squeezed into 00:00–24:00. A shared
+  crosshair lists every series at the hovered time. Marks and the tooltip show the local time
+  range, the value, and a unit (bpm, steps, ms, %, meters, sleep stage plus minutes). Point
+  tables use the same units and stay collapsed until a panel is expanded. No extra day-point
+  requests — the existing day fetch already returns every series.
+- **Last 7 days / All data / Custom no longer refetch.** The console loads `range=full` once per
+  study and include-archived setting, keeps that calendar in memory only (not `localStorage`),
+  and slices the other ranges in the browser. The grid stays up while a new study or archived
+  toggle is loading. Opened days are cached the same way, so previous/next does not download a
+  day again. `to_date` stays the server tally; on-screen totals and Monday–Sunday dimming are
+  recomputed for the slice. Scoring rules are unchanged.
+
+## [0.9.6] — 2026-11-24
+
+### Added
+
+- **Participant coverage calendar** on the Subjects page (List | Coverage). One row per
+  participant, Monday–Sunday weeks stacked vertically. Each day is three bands — heart rate,
+  steps, sleep — scored separately: green sufficient, amber partial, gray missing, hatched
+  not expected (outside the collection window, before the participant was added, or a future
+  day). Last 7 days keeps full weeks and dims dates outside the window. Dates are each
+  participant's local day. Sleep is shown on the wake-up date. A stored step total of 0 is
+  recorded data, not a missing day. Hover a day for heart-rate coverage, the step total and
+  recording coverage, and sleep duration. Click a day to open that day's intraday series
+  below the calendar, with a metric selector and previous/next day. The row shows the last
+  successful pull and heart-rate totals (on screen and to date), with steps and sleep counts
+  underneath. **Active only** and **Last 7 days** are the defaults. The status filter and
+  the date range are separate and persist in `localStorage` (`wh-coverage-include-archived`,
+  `wh-coverage-range`, `wh-coverage-start`, `wh-coverage-end`), as does List vs Coverage
+  (`wh-subjects-mode`).
+
+## [0.9.5] — 2026-11-19
+
+### Fixed
+
+- **Google Health token refresh no longer holds a `provider_accounts` row lock across the pull.**
+  `_fresh_token` was refreshing on every local day and only `flush()`ing the new access token
+  in the caller's transaction, so an exclusive lock sat on that row for the whole Google
+  read. A MySQL 1205 lock-wait timeout on that flush aborted on-demand consolidate before
+  any data was pulled. Refresh now runs only when the access token is expired or within
+  five minutes of expiry, and the new ciphertext is committed on a short-lived session
+  (with a few lock-wait retries). The caller's uncommitted daily rows are not committed
+  with the token. Lock-wait/deadlock is classified as `database_lock` (HTTP 503) with
+  retry-shortly guidance — not a re-link prompt. Logs record class/errno and traceback
+  frames, never SQL bound parameters.
+
+- **On-demand Pull + consolidate no longer dies as a bare `Internal Server Error`.**
+  `POST /admin/subjects/{id}/consolidate` now classifies unexpected failures (provider
+  timeout / unreachable / HTTP, token refresh, database, anything else), logs the full
+  traceback under a short `error_id`, and returns a JSON `detail` with a safe reason, the
+  failed local date, days already saved in that request, guidance, and that `error_id`.
+  Tokens, upstream bodies, PHI, and stack traces stay out of the response. Unhandled
+  exceptions on other routes get the same `error_id` safety net.
+- **Subject-detail pull progress no longer looks active after a failure.** The in-panel
+  notice switches from “Pulling …” to “Stopped at {window} (i/n)” in red, with how many
+  windows actually finished, so a first-chunk failure (e.g. Oct 24–Nov 2 of a three-window
+  backfill) is honest about partial success. The toast uses the same safe API message + ref.
+
+## [0.9.4] — 2026-11-11
+
+### Changed
+
+- **Subject detail card is quieter by default.** Export and Backfill / Pull + consolidate
+  sit in one **Data management** section; **Paired devices** is its own section. Both use
+  the same chevron disclosure as day rows, default **collapsed**, and persist in
+  `localStorage` (`wh-data-management-open`, `wh-paired-devices-open`; `"1"`/`"0"`, closed
+  when unset). The subject header (id, device chip, linked/revoke, collection-window badge)
+  stays always visible. A collapsed Data management header shows a compact reminder such as
+  `Backfill 05/01/2026 → 11/11/2026` (export dates if backfill is hidden; omitted if there
+  is nothing useful). Opening Data management shows the full Export row and Backfill
+  together — the inner Export-only toggle from 0.9.3 (`wh-export-open`) is gone.
+
+## [0.9.3] — 2026-11-11
+
+### Added
+
+- **Show registered on the Subjects list.** Next to **Show archived**, a matching checkbox
+  filters the table to currently linked subjects (the green **linked** badge). Default off
+  keeps today's list (all active subjects; archived only when **Show archived** is on). Both
+  on is an intersection. Filter is client-side on the existing `registered` flag.
+  **Show registered** and **Show archived** persist in `localStorage` (`wh-show-registered`,
+  `wh-show-archived`) so in-app navigation and reloads keep the filters.
+
+- **Collapsible Export on the subject detail card.** The EXPORT row (date range, format,
+  Download) folds away behind the EXPORT label so it is out of the way when not needed.
+  Default expanded; Backfill / Pull + consolidate stay visible. Open/closed is stored in
+  `localStorage` (`wh-export-open`) like Hide PHI / dark mode / the Subjects filters.
+
+### Fixed
+
+- **Paired devices panel shows the current pairing, not historical snapshots.**
+  `refresh_paired_devices` (run when consolidating a recent day) now replaces the stored
+  set with whatever Google returns from `GET /users/me/pairedDevices`, deleting rows for
+  unpaired / previously paired trackers. A currently paired tracker and scale both still
+  appear. A failed Google list does not prune. Existing leftover rows disappear on the
+  next successful refresh (e.g. Pull + consolidate of a recent day).
+
+## [0.9.2] — 2026-11-05
+
+### Fixed
+
+- **Unauthorized Google sign-in shows a readable page.** Researchers who are not yet
+  on Research staff (or a study membership) were landing on `/auth/callback` and seeing
+  raw JSON `{"detail":"This Google account is not authorized"}`. The callback now
+  returns a LoginView-styled HTML page: short title, plain language that this Google
+  account is not set up for Wearable Hub yet, a prompt to contact the study PI/admin,
+  the email Google returned (the signer's own), and a **Back to sign in** button.
+  Clients that send `Accept: application/json` still get the same `detail`. Authorized
+  sign-in is unchanged.
+
+## [0.9.1] — 2026-11-05
+
+### Added
+
+- **Rename a study after creation.** Study admins and superusers can change `studies.name`
+  via `PATCH /admin/studies/{id}` (`StudyUpdate.name`, optional; trimmed; empty / whitespace
+  rejected with 400). The Studies settings card adds a Study name field next to PI / IRB —
+  same blur-to-save as those fields. Creating a study is still superuser-only; plain members
+  remain read-only (403).
 
 ## [0.9.0] — 2026-10-11
 

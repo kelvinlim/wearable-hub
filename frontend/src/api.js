@@ -2,6 +2,8 @@
 // (BASE_URL = "/wearable/" in prod, "/" in a plain build) so they survive the host-nginx
 // prefix strip; nginx/Vite proxy them to the backend (same-origin, no CORS).
 
+import { formatApiError } from "./utils/apiError";
+
 export const apiBase = (import.meta.env.BASE_URL || "/").replace(/\/$/, ""); // e.g. "/wearable"
 
 async function req(path, opts = {}) {
@@ -14,9 +16,9 @@ async function req(path, opts = {}) {
     try {
       detail = (await res.json()).detail;
     } catch {
-      detail = res.statusText;
+      detail = null;
     }
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    throw new Error(formatApiError(detail, res.statusText));
   }
   if (res.status === 204) return null;
   return res.json();
@@ -33,6 +35,16 @@ export const api = {
     req(`/admin/studies/${studyId}`, { method: "PATCH", body: JSON.stringify(body) }),
   listSubjects: (studyId, includeArchived = false) =>
     req(`/admin/studies/${studyId}/subjects${includeArchived ? "?include_archived=true" : ""}`),
+  coverage: (studyId, { range = "7d", start, end, includeArchived = false } = {}) => {
+    const q = new URLSearchParams();
+    q.set("range", range);
+    if (includeArchived) q.set("include_archived", "true");
+    if (range === "custom") {
+      if (start) q.set("start", start);
+      if (end) q.set("end", end);
+    }
+    return req(`/admin/studies/${studyId}/coverage?${q}`);
+  },
   archiveSubject: (subjectId) =>
     req(`/admin/subjects/${subjectId}/archive`, { method: "POST" }),
   unarchiveSubject: (subjectId) =>
