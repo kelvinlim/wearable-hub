@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app import consolidation
+from app import db as db_module
 from app.db import get_webhook_db
 from app.main import app
 
@@ -90,6 +91,26 @@ def test_webhook_drain_coalesces_while_busy(monkeypatch):
     first.join(timeout=5)
     assert calls["n"] == 2
     consolidation.reset_webhook_drain_gate()
+
+
+def test_webhook_db_closes_session_on_checkout_error(monkeypatch):
+    closed = {"n": 0}
+
+    class BoomSession:
+        def connection(self):
+            raise RuntimeError("database unavailable")
+
+        def close(self):
+            closed["n"] += 1
+
+    monkeypatch.setattr(db_module, "SessionLocal", lambda: BoomSession())
+    gen = get_webhook_db()
+    try:
+        next(gen)
+        raise AssertionError("checkout error must propagate")
+    except RuntimeError as exc:
+        assert "database unavailable" in str(exc)
+    assert closed["n"] == 1
 
 
 def test_webhook_pool_timeout_returns_200(monkeypatch):

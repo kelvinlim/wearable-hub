@@ -55,6 +55,9 @@ def get_webhook_db() -> Generator[Session, None, None]:
             candidate.close()
             log.warning("webhook db pool busy attempt=%s/3", attempt)
             time.sleep(0.15 * attempt)
+        except Exception:
+            candidate.close()
+            raise
     if db is None:
         assert last is not None
         raise last
