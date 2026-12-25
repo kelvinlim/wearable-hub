@@ -411,7 +411,12 @@ def _garmin_store_permissions(db: Session, datatype: str, body) -> None:
         log.info(
             "Garmin userPermissionsChange account=%s keys=%s", acct.id, sorted(item.keys())
         )
+        bound_user_id = acct.provider_user_id
         acct = _reload_garmin_account(db, acct)
+        # resolve_account may have bound a missing userId in memory. autoflush=False
+        # means populate_existing would otherwise restore the stored null.
+        if bound_user_id and not acct.provider_user_id:
+            acct.provider_user_id = bound_user_id
         raw = dict(acct.raw_token_json) if isinstance(acct.raw_token_json, dict) else {}
         raw["permissions_event"] = item
         if "oauth_version" not in raw:

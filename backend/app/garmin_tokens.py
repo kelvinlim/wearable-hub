@@ -170,9 +170,12 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
         )
     if res.expires_at is not None:
         account.token_expires_at = res.expires_at
-    elif account.token_expires_at is None:
+    else:
+        # The previous timestamp is why this refresh ran. Keeping it would leave the
+        # new access token inside the skew and rotate the refresh token on every use.
+        account.token_expires_at = None
         log.warning(
-            "Garmin refresh for account %s omitted expires_in; leaving token_expires_at unset",
+            "Garmin refresh for account %s omitted expires_in; clearing token_expires_at",
             account.id,
         )
     raw = dict(res.raw or {})

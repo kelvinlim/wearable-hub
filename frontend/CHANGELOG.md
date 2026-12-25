@@ -36,7 +36,9 @@ milestone progress rather than released versions.
   An unexpired access token is still used when no refresh token is stored. User-id
   backfill ignores revoked rows that kept `provider_user_id`, and push matching
   prefers the registered row. The permissions webhook re-reads `raw_token_json`
-  under lock so it cannot clobber refresh bookkeeping.
+  under lock so it cannot clobber refresh bookkeeping, and a first-seen `userId`
+  bind survives that reload. A refresh that omits `expires_in` clears the old
+  expiry so the new access token is not treated as still due.
 
 ## [0.9.10] — 2026-12-14
 

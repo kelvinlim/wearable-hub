@@ -447,6 +447,24 @@ def test_fresh_token_skips_refresh_outside_skew_and_keeps_token_if_omitted(db, m
     assert fresh_access_token(db, acct) == "at3"
     assert acct.refresh_token == "rt"  # omitted refresh token does not wipe the stored one
 
+    acct.token_expires_at = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: TokenResult(
+            access_token="at4", refresh_token="rt4", expires_at=None,
+            scope=None, provider_user_id=None,
+            raw={"access_token": "at4", "refresh_token": "rt4", "oauth_version": 2},
+        ),
+    )
+    assert fresh_access_token(db, acct) == "at4"
+    assert acct.token_expires_at is None
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: (_ for _ in ()).throw(AssertionError("should not refresh again")),
+    )
+    assert fresh_access_token(db, acct) == "at4"
+
 
 def test_reload_sees_tokens_rotated_by_another_session(db, monkeypatch):
     """A session that already loaded the row must re-read after another writer rotates."""
@@ -955,6 +973,21 @@ def test_permissions_webhook_stores_event_and_deregister_still_revokes(client):
     assert row.raw_token_json["permissions_event"]["later"] is True
     assert row.raw_token_json["refresh_token_expires_at"] == "2026-12-31T00:00:00"
     assert row.raw_token_json["oauth1_raw"] == {"oauth_token": "keep"}
+    s.close()
+
+    s = Session()
+    unbound = _seed(s, entry_code="BIND1", registered=True, provider_user_id=None)
+    unbound_id = unbound.id
+    s.close()
+    r = c.post(
+        "/webhooks/garmin/userPermissionsChange",
+        json={"userPermissionsChange": [{"userId": "U-BIND", "bound": True}]},
+    )
+    assert r.status_code == 200
+    s = Session()
+    row = s.get(ProviderAccount, unbound_id)
+    assert row.provider_user_id == "U-BIND"
+    assert row.raw_token_json["permissions_event"]["bound"] is True
     s.close()
 
     r = c.post("/webhooks/garmin/deregistrations", json={"deregistrations": [{"userId": "U9"}]})
