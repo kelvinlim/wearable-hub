@@ -411,12 +411,28 @@ def _garmin_store_permissions(db: Session, datatype: str, body) -> None:
         log.info(
             "Garmin userPermissionsChange account=%s keys=%s", acct.id, sorted(item.keys())
         )
+        acct = _reload_garmin_account(db, acct)
         raw = dict(acct.raw_token_json) if isinstance(acct.raw_token_json, dict) else {}
         raw["permissions_event"] = item
         if "oauth_version" not in raw:
             raw["oauth_version"] = garmin.oauth_version(acct)
         acct.raw_token_json = raw
     db.commit()
+
+
+def _reload_garmin_account(db: Session, acct: ProviderAccount) -> ProviderAccount:
+    """Re-read the row under lock so a concurrent refresh's raw_token_json is not overwritten."""
+    if acct.id is None:
+        return acct
+    stmt = (
+        select(ProviderAccount)
+        .where(ProviderAccount.id == acct.id)
+        .execution_options(populate_existing=True)
+    )
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name != "sqlite":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt) or acct
 
 
 def _garmin_deregister(db: Session, body: dict) -> None:

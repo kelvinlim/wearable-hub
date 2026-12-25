@@ -108,14 +108,19 @@ def resolve_account(db: Session, item: dict) -> ProviderAccount | None:
     """
     user_id = item.get("userId")
     if user_id is not None:
-        acct = db.scalar(
-            select(ProviderAccount).where(
-                ProviderAccount.provider == garmin.NAME,
-                ProviderAccount.provider_user_id == str(user_id),
+        matches = list(
+            db.scalars(
+                select(ProviderAccount).where(
+                    ProviderAccount.provider == garmin.NAME,
+                    ProviderAccount.provider_user_id == str(user_id),
+                )
             )
         )
-        if acct:
-            return acct
+        registered = [acct for acct in matches if acct.registered]
+        if registered:
+            return registered[0]
+        if matches:
+            return matches[0]
     candidates = list(
         db.scalars(
             select(ProviderAccount).where(

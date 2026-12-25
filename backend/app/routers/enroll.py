@@ -264,6 +264,12 @@ def _garmin_oauth2_callback(db: Session, acct: ProviderAccount, code: str) -> HT
 
     acct.access_token = encrypt(result.access_token)
     acct.refresh_token = encrypt(result.refresh_token) if result.refresh_token else None
+    if result.expires_at is None:
+        log.warning(
+            "Garmin OAuth2 token response omitted expires_in for account %s; "
+            "token_expires_at left unset so refresh is not forced on every use",
+            acct.id,
+        )
     acct.token_expires_at = result.expires_at
     acct.scope = result.scope
     # A failed user-id lookup must not wipe an id already stored (re-consent).

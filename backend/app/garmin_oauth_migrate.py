@@ -60,11 +60,14 @@ def _registered_garmin(db: Session) -> list[ProviderAccount]:
 
 
 def _other_with_user_id(db: Session, user_id: str, account_id: int) -> ProviderAccount | None:
+    # Revoked rows keep provider_user_id for history. They are not a live collision:
+    # a re-enrolled subject can reuse that Garmin userId on the registered row.
     return db.scalar(
         select(ProviderAccount).where(
             ProviderAccount.provider == garmin.NAME,
             ProviderAccount.provider_user_id == user_id,
             ProviderAccount.id != account_id,
+            ProviderAccount.registered.is_(True),
         )
     )
 

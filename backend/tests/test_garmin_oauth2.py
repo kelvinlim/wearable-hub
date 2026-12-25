@@ -435,6 +435,7 @@ def test_fresh_token_skips_refresh_outside_skew_and_keeps_token_if_omitted(db, m
     assert fresh_access_token(db, acct) == "at"
 
     acct.token_expires_at = datetime.utcnow() - timedelta(seconds=1)
+    db.commit()
     monkeypatch.setattr(
         "app.garmin_tokens.garmin.refresh",
         lambda rt: TokenResult(
@@ -445,6 +446,48 @@ def test_fresh_token_skips_refresh_outside_skew_and_keeps_token_if_omitted(db, m
     monkeypatch.setattr("app.garmin_tokens.encrypt", lambda v: v)
     assert fresh_access_token(db, acct) == "at3"
     assert acct.refresh_token == "rt"  # omitted refresh token does not wipe the stored one
+
+
+def test_reload_sees_tokens_rotated_by_another_session(db, monkeypatch):
+    """A session that already loaded the row must re-read after another writer rotates."""
+    acct = _acct(
+        db, access_token="old-at", refresh_token="old-rt",
+        token_expires_at=datetime.utcnow() - timedelta(minutes=1),
+        raw_token_json={"oauth_version": 2},
+    )
+    Other = sessionmaker(bind=db.get_bind(), autoflush=False, expire_on_commit=False)
+    other = Other()
+    row = other.get(ProviderAccount, acct.id)
+    row.access_token = "new-at"
+    row.refresh_token = "new-rt"
+    row.token_expires_at = datetime.utcnow() + timedelta(hours=5)
+    other.commit()
+    other.close()
+
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: (_ for _ in ()).throw(AssertionError(f"spent refresh {rt}")),
+    )
+    assert acct.refresh_token == "old-rt"
+    assert fresh_access_token(db, acct) == "new-at"
+    db.refresh(acct)
+    assert acct.refresh_token == "new-rt"
+
+
+def test_unexpired_access_token_used_when_refresh_token_missing(db, monkeypatch):
+    acct = _acct(
+        db, access_token="still-good", refresh_token=None,
+        token_expires_at=datetime.utcnow() + timedelta(minutes=2),
+        raw_token_json={"oauth_version": 2},
+    )
+    monkeypatch.setattr("app.garmin_tokens.decrypt", lambda v: v)
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: (_ for _ in ()).throw(AssertionError("refresh")),
+    )
+    assert fresh_access_token(db, acct) == "still-good"
+    assert acct.registered is True
 
 
 def test_missing_refresh_token_does_not_revoke(db, monkeypatch):
@@ -570,6 +613,10 @@ def test_needs_refresh_honors_refresh_token_expiry_bookkeeping():
     assert needs_refresh(acct) is True
     oauth1 = ProviderAccount(token_expires_at=None, raw_token_json={"oauth_version": 1})
     assert needs_refresh(oauth1) is False
+    unknown_expiry = ProviderAccount(
+        token_expires_at=None, raw_token_json={"oauth_version": 2},
+    )
+    assert needs_refresh(unknown_expiry) is False
 
 
 def test_sweep_refreshes_due_oauth2_and_revokes_invalid_grant(db, monkeypatch):
@@ -878,6 +925,36 @@ def test_permissions_webhook_stores_event_and_deregister_still_revokes(client):
     assert row.raw_token_json["permissions_event"]["unknown"] == {"keep": True}
     landed = s.scalar(select(HealthData).where(HealthData.datatype == "userPermissionsChange"))
     assert landed is not None and landed.provider_account_id == acct_id
+    s.close()
+
+    # A refresh that committed after this session loaded the row must survive the
+    # permissions write. Hold a stale instance, let another session store bookkeeping,
+    # then persist the event.
+    s = Session()
+    stale = s.get(ProviderAccount, acct_id)
+    stale.raw_token_json = {"oauth_version": 2, "permissions": {"old": True}}
+    s.commit()
+    other = Session()
+    current = other.get(ProviderAccount, acct_id)
+    current.raw_token_json = {
+        "oauth_version": 2,
+        "refresh_token_expires_at": "2026-12-31T00:00:00",
+        "oauth1_raw": {"oauth_token": "keep"},
+    }
+    other.commit()
+    other.close()
+    from app.routers.webhooks import _garmin_store_permissions
+
+    _garmin_store_permissions(
+        s, "userPermissionsChange",
+        {"userPermissionsChange": [{"userId": "U9", "later": True}]},
+    )
+    s.close()
+    s = Session()
+    row = s.get(ProviderAccount, acct_id)
+    assert row.raw_token_json["permissions_event"]["later"] is True
+    assert row.raw_token_json["refresh_token_expires_at"] == "2026-12-31T00:00:00"
+    assert row.raw_token_json["oauth1_raw"] == {"oauth_token": "keep"}
     s.close()
 
     r = c.post("/webhooks/garmin/deregistrations", json={"deregistrations": [{"userId": "U9"}]})

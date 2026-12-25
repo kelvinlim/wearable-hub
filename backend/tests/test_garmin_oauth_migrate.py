@@ -85,6 +85,19 @@ def test_user_id_dry_run_makes_no_calls(db, monkeypatch):
     assert report["stopped"] is False
 
 
+def test_user_id_backfill_ignores_revoked_row_holding_same_userid(db, monkeypatch):
+    _identity(monkeypatch)
+    revoked = _acct(db, provider_user_id="U1", registered=False, access_token=None, refresh_token=None)
+    live = _acct(db, provider_user_id=None, access_token="b-uat", refresh_token="b-sec")
+    monkeypatch.setattr(migrate.garmin, "fetch_user_id", lambda uat, secret: "U1")
+    report = migrate.backfill_user_ids(db, dry_run=False)
+    assert report["stopped"] is False
+    assert report["collisions"] == []
+    assert live.provider_user_id == "U1"
+    assert revoked.provider_user_id == "U1"
+    assert report["updated"][0]["account_id"] == live.id
+
+
 def test_user_id_collision_stops_without_writing(db, monkeypatch):
     _identity(monkeypatch)
     owner = _acct(db, provider_user_id="U1", access_token="owner")

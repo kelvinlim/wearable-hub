@@ -28,6 +28,16 @@ milestone progress rather than released versions.
   `https://lnpitask.umn.edu/wearable/enroll/callback`, matching `.env.sample` and the
   portal registration doc. Set the env var explicitly in production.
 
+### Fixed
+
+- **Garmin OAuth2 refresh and migration races.** A locked reload now refreshes an
+  account already in the session, so a concurrent rotation cannot spend a stale
+  refresh token. A missing `expires_in` no longer forces a refresh on every use.
+  An unexpired access token is still used when no refresh token is stored. User-id
+  backfill ignores revoked rows that kept `provider_user_id`, and push matching
+  prefers the registered row. The permissions webhook re-reads `raw_token_json`
+  under lock so it cannot clobber refresh bookkeeping.
+
 ## [0.9.10] — 2026-12-14
 
 ### Added

@@ -48,7 +48,10 @@ def needs_refresh(account: ProviderAccount, *, now: datetime | None = None) -> b
     now = now or datetime.utcnow()
     s = get_settings()
     skew = timedelta(seconds=max(0, int(s.garmin_refresh_skew_seconds)))
-    if account.token_expires_at is None or account.token_expires_at <= now + skew:
+    # A missing access-token expiry is not itself a reason to rotate. Garmin refresh
+    # tokens are single-use; treating null as due would refresh on every backfill,
+    # revoke, user-id lookup, and scheduler sweep.
+    if account.token_expires_at is not None and account.token_expires_at <= now + skew:
         return True
     raw = account.raw_token_json if isinstance(account.raw_token_json, dict) else {}
     refresh_exp = _parse_iso(raw.get("refresh_token_expires_at"))
@@ -67,7 +70,15 @@ def _reload_locked(db: Session, account: ProviderAccount) -> ProviderAccount:
     """
     if account.id is None:
         return account
-    stmt = select(ProviderAccount).where(ProviderAccount.id == account.id)
+    # populate_existing: FOR UPDATE alone does not refresh an instance already in
+    # this session. Without it a concurrent rotation leaves the stale refresh
+    # ciphertext in memory, the next call spends a spent token, and invalid_grant
+    # can revoke a grant the other writer just stored.
+    stmt = (
+        select(ProviderAccount)
+        .where(ProviderAccount.id == account.id)
+        .execution_options(populate_existing=True)
+    )
     bind = db.get_bind()
     if bind is not None and bind.dialect.name != "sqlite":
         stmt = stmt.with_for_update()
@@ -112,7 +123,20 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
             db.commit()
             return token
     if not account.refresh_token:
+        # Inside the skew the access token can still be unexpired. Use it rather than
+        # failing backfill or skipping the outbound Garmin revoke.
+        token = decrypt(account.access_token)
+        now = datetime.utcnow()
+        still_valid = token and (
+            account.token_expires_at is None or account.token_expires_at > now
+        )
         db.commit()
+        if still_valid:
+            log.warning(
+                "Garmin account %s has no refresh token; using the current access token",
+                account.id,
+            )
+            return token
         raise garmin.MissingRefreshTokenError("no refresh token on record")
     sent_ciphertext = account.refresh_token
     try:
@@ -120,7 +144,13 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
     except garmin.GrantRevokedError:
         account_id = account.id
         db.commit()
-        current = db.get(ProviderAccount, account_id) if account_id is not None else None
+        current = None
+        if account_id is not None:
+            current = db.scalar(
+                select(ProviderAccount)
+                .where(ProviderAccount.id == account_id)
+                .execution_options(populate_existing=True)
+            )
         rotated = _token_if_rotated(current, sent_ciphertext)
         if rotated:
             log.info(
@@ -138,7 +168,13 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
             "(confirm live that every refresh rotates)",
             account.id,
         )
-    account.token_expires_at = res.expires_at
+    if res.expires_at is not None:
+        account.token_expires_at = res.expires_at
+    elif account.token_expires_at is None:
+        log.warning(
+            "Garmin refresh for account %s omitted expires_in; leaving token_expires_at unset",
+            account.id,
+        )
     raw = dict(res.raw or {})
     prev = account.raw_token_json if isinstance(account.raw_token_json, dict) else {}
     for key in _RETAINED_RAW_KEYS:
