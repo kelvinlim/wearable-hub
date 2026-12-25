@@ -133,8 +133,19 @@ for the feature log + verified API
 findings. Remaining: live Garmin verification once portal webhooks are registered; production
 Restricted-scope review.
 
-- **Garmin provider (push model).** Second provider via OAuth 1.0a (`app/providers/garmin.py`,
-  `requests-oauthlib`) — **no refresh tokens, no subscription API**. Garmin **pushes the values**,
+- **Garmin provider (push model).** Second provider. **Default auth is still OAuth 1.0a**
+  (`GARMIN_AUTH_MODE=oauth1`, `app/providers/garmin.py`, `requests-oauthlib`) — no refresh,
+  no subscription API. **OAuth 2.0 PKCE is implemented beside it.** Garmin converted the
+  portal app on 2026-12-09 (OAuth2 secret on the Apps tab; existing OAuth1 tokens keep
+  working; new users must use OAuth2; UAT no longer appears in PING/PUSH). Production
+  stays on `oauth1` until `GARMIN_AUTH_MODE=oauth2` is set (client id/secret, diauth
+  token URL). OAuth2 refresh tokens rotate and are committed before the next call
+  (`app/garmin_tokens.py`); a scheduler sweep refreshes idle PUSH accounts. Per-row
+  `raw_token_json.oauth_version` picks Bearer vs HMAC so mixed rows work during the
+  30-day overlap. **OAuth 1 retires 2026-12-31.** Cutover:
+  [docs/garmin-oauth2-cutover.md](docs/garmin-oauth2-cutover.md). Plan:
+  [docs/garmin-oauth2-migration-plan.md](docs/garmin-oauth2-migration-plan.md).
+  Garmin **pushes the values**,
   so there's no pull/consolidation: `app/garmin_ingest.py` lands each push raw in `health_data`,
   resolves the account by Garmin `userId` (stored in `provider_user_id`), and **merges** the mapped
   metrics into `daily_health`/`health_data_points` per-datatype + idempotently (re-pushes
@@ -159,10 +170,14 @@ Restricted-scope review.
 - **Per-device enrollment.** `entry_code` lives on `provider_accounts` (one per device), not
   `subjects` — a subject can register any mix of Fitbit, Garmin, and Oura. Staff create registrations
   (`POST /admin/subjects/{id}/registrations`); `/enroll` looks up the code → provider → OAuth, and
-  one `/enroll/callback` dispatches Google (`code`+`state`) vs Garmin (`oauth_token`+`oauth_verifier`).
-  Migration `0014` moved existing codes onto each subject's fitbit account. For Garmin the
-  repurposed columns: `state`=request token, `code_verifier`=request secret, `access_token`=UAT,
-  `refresh_token`=token secret, `provider_user_id`=`userId`.
+  one `/enroll/callback` dispatches `oauth_token`+`oauth_verifier` to Garmin OAuth1, and
+  `code`+`state` by the account's provider (Fitbit, Oura, or Garmin OAuth2).
+  Migration `0014` moved existing codes onto each subject's fitbit account. Garmin OAuth1
+  column meanings: `state`=request token, `code_verifier`=request secret, `access_token`=UAT,
+  `refresh_token`=token secret, `token_expires_at` null, `provider_user_id`=`userId`,
+  `raw_token_json.oauth_version`=1. Garmin OAuth2 uses the Fitbit meanings (state, PKCE
+  verifier, access + rotating refresh, `token_expires_at` from `expires_in`,
+  `oauth_version`=2). Legacy rows with no stamp and a null expiry are OAuth1.
 - **Which provider next?** See
   [docs/wearable-provider-landscape.md](docs/wearable-provider-landscape.md) — validation +
   API survey. Short version: Whoop/Withings/Polar are drop-in (OAuth2 + webhooks, shaped like

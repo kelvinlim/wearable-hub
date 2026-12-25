@@ -13,8 +13,10 @@ After=wearable-network.service
 [Container]
 ContainerName=wearable-backend
 Image=localhost/wearable-backend:latest
-# Loads all settings incl. Garmin OAuth1a (GARMIN_CONSUMER_KEY/SECRET, GARMIN_OAUTH_REDIRECT_URI).
-# Host nginx must also proxy /webhooks/garmin/* here (like /enroll and /webhooks/google-health).
+# Loads all settings, including Garmin. OAuth2 stays off until GARMIN_AUTH_MODE=oauth2
+# is set in this file (client id/secret too). See docs/garmin-oauth2-cutover.md.
+# Keep GARMIN_CONSUMER_KEY/SECRET until OAuth1 is retired — token-exchange is signed
+# with them. Host nginx proxies /webhooks/garmin/* here.
 EnvironmentFile=/home/kolim/Projects/wearable-hub/.env
 PublishPort=8010:8000
 # Service-account key for Tier-1 subscriber registration (mount the host dir read-only).

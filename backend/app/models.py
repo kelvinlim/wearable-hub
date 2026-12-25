@@ -174,11 +174,17 @@ class ProviderAccount(Base):
     """One row per subject+provider — a *device registration*. Holds the per-device enrollment
     `entry_code`, OAuth state, and encrypted tokens. A subject may have several (e.g. Fitbit + Garmin).
 
-    `state` keys the OAuth callback lookup (persisted here, NOT in process globals). For Garmin
-    (OAuth1a) the transient fields are repurposed: `state` holds the request token, `code_verifier`
-    the request-token secret, `access_token` the user access token (UAT), and `refresh_token` the
-    Garmin token secret (needed to sign API calls). `token_expires_at` stays null (Garmin tokens
-    don't expire).
+    `state` keys the OAuth callback lookup (persisted here, NOT in process globals).
+
+    Garmin column meanings depend on the token version, stamped `raw_token_json["oauth_version"]`
+    (1 or 2). Legacy rows with no stamp and a null `token_expires_at` are OAuth1.
+
+    - OAuth1 (default until cutover): during the handshake `state` is the request token and
+      `code_verifier` the request secret. Afterwards `access_token` is the user access token,
+      `refresh_token` is the HMAC token secret, and `token_expires_at` stays null.
+    - OAuth2: during the handshake `state` / `code_verifier` are the OAuth state and PKCE
+      verifier (same as Fitbit). Afterwards `access_token` / `refresh_token` are the OAuth2
+      pair (refresh rotates) and `token_expires_at` comes from `expires_in`.
     """
 
     __tablename__ = "provider_accounts"
@@ -191,7 +197,7 @@ class ProviderAccount(Base):
 
     # OAuth flow state
     state: Mapped[str | None] = mapped_column(String(255), index=True)
-    code_verifier: Mapped[str | None] = mapped_column(String(255))  # PKCE (Garmin: request secret)
+    code_verifier: Mapped[str | None] = mapped_column(String(255))  # PKCE (Garmin OAuth1: request secret)
 
     # Tokens (Fernet ciphertext for access/refresh)
     access_token: Mapped[str | None] = mapped_column(Text)

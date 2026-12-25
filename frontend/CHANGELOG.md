@@ -4,6 +4,43 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [0.9.11] — 2026-12-25
+
+### Added
+
+- **Garmin OAuth 2.0 (PKCE), gated by `GARMIN_AUTH_MODE`.** The default stays `oauth1`,
+  so enroll, push, backfill, and deregister are unchanged until that setting is flipped.
+  Garmin converted the portal app on 2026-12-09: existing OAuth1 tokens keep working,
+  new users must use OAuth2, and the User Access Token no longer appears in PING/PUSH
+  notifications. `oauth2` adds PKCE enroll (`oauth2Confirm`), rotating refresh committed
+  before the next Garmin call, a scheduler sweep for idle push accounts, and Bearer
+  calls on rows whose `raw_token_json.oauth_version` is 2 (OAuth1 rows keep HMAC, so
+  mixed accounts work during the 30-day overlap). `python -m app.garmin_oauth_migrate`
+  backfills null Garmin user ids and batch-exchanges OAuth1 tokens (paced under
+  200/min, dry-run by default); the same actions are
+  `POST /admin/garmin/oauth2/user-ids` and `/exchange`. `userPermissionsChange` pushes
+  are stored and do not revoke. Cutover steps:
+  [docs/garmin-oauth2-cutover.md](../docs/garmin-oauth2-cutover.md).
+
+### Changed
+
+- **`GARMIN_OAUTH_REDIRECT_URI` default** is
+  `https://lnpitask.umn.edu/wearable/enroll/callback`, matching `.env.sample` and the
+  portal registration doc. Set the env var explicitly in production.
+
+### Fixed
+
+- **Garmin OAuth2 refresh and migration races.** A locked reload now refreshes an
+  account already in the session, so a concurrent rotation cannot spend a stale
+  refresh token. A missing `expires_in` no longer forces a refresh on every use.
+  An unexpired access token is still used when no refresh token is stored. User-id
+  backfill ignores revoked rows that kept `provider_user_id`, and push matching
+  prefers the registered row. The permissions webhook re-reads `raw_token_json`
+  under lock so it cannot clobber refresh bookkeeping, and a first-seen `userId`
+  bind survives that reload. A refresh that omits `expires_in` clears an elapsed
+  expiry so the new access token is not treated as still due, and keeps a
+  still-valid expiry when refresh ran only because the refresh token was near.
+
 ## [0.9.10] — 2026-12-14
 
 ### Added

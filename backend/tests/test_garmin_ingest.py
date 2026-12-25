@@ -343,6 +343,24 @@ def test_reprocess_repopulates_after_optin(db):
     assert after  # now populated from stored data, no Garmin call
 
 
+def test_resolve_prefers_registered_row_when_revoked_row_keeps_userid(db):
+    revoked = _seed(db)
+    revoked.registered = False
+    study = Study(name="S2")
+    db.add(study)
+    db.flush()
+    subj = Subject(study_id=study.id, status="registered")
+    db.add(subj)
+    db.flush()
+    live = ProviderAccount(
+        subject_id=subj.id, provider="garmin", registered=True, provider_user_id="U1"
+    )
+    db.add(live)
+    db.commit()
+    found = garmin_ingest.resolve_account(db, {"userId": "U1"})
+    assert found is not None and found.id == live.id
+
+
 def test_unresolved_account_lands_raw_only(db):
     _seed(db)
     other = dict(_DAILIES, userId="UNKNOWN")

@@ -43,8 +43,16 @@ def revoke_account(db: Session, acct: ProviderAccount) -> bool:
     token_sent = False
     try:
         if acct.provider == garmin.NAME:
-            # Garmin OAuth1a needs both the UAT (access_token) and the token secret (refresh_token).
-            if acct.access_token and acct.refresh_token:
+            if garmin.is_oauth2(acct):
+                # Refresh (and commit the rotated pair) before the Bearer DELETE.
+                from app.garmin_tokens import fresh_access_token
+
+                token = fresh_access_token(db, acct)
+                if token:
+                    garmin.deregister(token, bearer=True)
+                    token_sent = True
+            elif acct.access_token and acct.refresh_token:
+                # OAuth1: UAT + HMAC token secret, until this row is exchanged or retired.
                 garmin.deregister(decrypt(acct.access_token), decrypt(acct.refresh_token))
                 token_sent = True
         elif acct.provider == oura.NAME:
@@ -60,6 +68,9 @@ def revoke_account(db: Session, acct: ProviderAccount) -> bool:
             if token:
                 fitbit_gh.revoke(token)
                 token_sent = True
+    except garmin.GrantRevokedError as exc:
+        # Refresh or Bearer DELETE says the grant is already dead. Still clear it locally.
+        log.info("Garmin grant already revoked for provider_account %s: %s", acct.id, exc)
     except Exception:  # noqa: BLE001 — never let a provider hiccup block the local revoke
         log.exception(
             "Provider revoke failed for provider_account %s; marking revoked locally", acct.id

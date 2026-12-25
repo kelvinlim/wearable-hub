@@ -10,6 +10,10 @@ Jobs (all defensive — a failure is logged, never crashes the scheduler):
     to disable.
   - **oura_renew** (daily cron, only when OURA_CLIENT_ID is set): Oura's app-level webhook
     subscriptions expire; renew any within OURA_WEBHOOK_RENEW_DAYS_BEFORE of expiry.
+  - **garmin_refresh** (interval, `GARMIN_REFRESH_INTERVAL_MINUTES`, default 60; 0 disables):
+    refresh registered Garmin OAuth2 rows whose access token (or observed refresh token)
+    is inside the skew window. PUSH accounts never refresh via consolidation, so without
+    this an idle subject's refresh token can lapse. OAuth1 rows are skipped.
 
 The real-time path (webhook → BackgroundTasks) remains the primary, freshest mechanism; this
 service is purely the durable backstop.
@@ -73,6 +77,22 @@ def _oura_renew_job() -> None:
         log.exception("oura webhook renew failed")
 
 
+def _garmin_refresh_job() -> None:
+    from app.garmin_tokens import refresh_expiring_accounts
+
+    db = SessionLocal()
+    try:
+        result = refresh_expiring_accounts(db)
+        if result["refreshed"] or result["revoked"] or result["errors"]:
+            log.info("garmin oauth2 refresh: %s", result)
+        else:
+            log.debug("garmin oauth2 refresh: nothing due (%s skipped)", result["skipped"])
+    except Exception:  # noqa: BLE001 — keep the scheduler alive
+        log.exception("garmin oauth2 refresh failed")
+    finally:
+        db.close()
+
+
 def main() -> None:
     s = get_settings()
     sched = BlockingScheduler()
@@ -85,11 +105,20 @@ def main() -> None:
         sched.add_job(
             _oura_renew_job, "cron", hour=s.consolidation_nightly_hour, minute=30, id="oura_renew"
         )
+    if s.garmin_refresh_interval_minutes > 0:
+        sched.add_job(
+            _garmin_refresh_job,
+            "interval",
+            minutes=s.garmin_refresh_interval_minutes,
+            id="garmin_refresh",
+        )
     log.info(
-        "scheduler starting: nightly@%02d:00 UTC, drain every %s min, oura renew %s",
+        "scheduler starting: nightly@%02d:00 UTC, drain every %s min, oura renew %s, "
+        "garmin refresh every %s min",
         s.consolidation_nightly_hour,
         s.consolidation_drain_interval_minutes or "off",
         "on" if s.oura_client_id else "off",
+        s.garmin_refresh_interval_minutes or "off",
     )
     sched.start()
 
