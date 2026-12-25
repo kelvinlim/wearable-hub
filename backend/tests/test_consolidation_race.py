@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -506,3 +507,196 @@ def test_lock_timeout_returns_row_to_pending(file_db, monkeypatch):
     assert _state(db, account_id).status == "pending"
     assert result["errors"] == 1
     assert result["done"] == 0
+
+
+def test_mark_dirty_does_not_clear_running_after_stale_done_read(file_db):
+    """A mark that observed `done` must not write `pending` over a later claim."""
+    db, Factory, account_id = file_db
+    db.add(ConsolidationState(provider_account_id=account_id, local_date=D, status="done"))
+    db.commit()
+    other = Factory()
+    try:
+        row = _state(other, account_id)
+        row.status = "running"
+        other.commit()
+    finally:
+        other.close()
+    # Force the stale path: the row is running now, so mark_dirty must keep it running.
+    consolidation.mark_dirty(db, account_id, [D])
+    db.expire_all()
+    row = _state(db, account_id)
+    assert row.status == "running"
+
+
+def test_late_mark_dirty_after_done_sets_pending(file_db):
+    db, _Factory, account_id = file_db
+    db.add(ConsolidationState(provider_account_id=account_id, local_date=D, status="done"))
+    db.commit()
+    consolidation.mark_dirty(db, account_id, [D])
+    db.expire_all()
+    assert _state(db, account_id).status == "pending"
+
+
+def test_reclaim_does_not_clobber_done_after_stale_list(file_db, monkeypatch):
+    db, Factory, account_id = file_db
+    db.add(ConsolidationState(provider_account_id=account_id, local_date=D, status="running"))
+    db.commit()
+
+    real = consolidation.try_account_consolidation_lock
+
+    @contextmanager
+    def finish_then_lock(db_, acct_id):
+        other = Factory()
+        try:
+            row = _state(other, acct_id)
+            row.status = "done"
+            other.commit()
+        finally:
+            other.close()
+        with real(db_, acct_id) as acquired:
+            yield acquired
+
+    monkeypatch.setattr(consolidation, "try_account_consolidation_lock", finish_then_lock)
+    assert consolidation.reclaim_orphaned_running(db) == 0
+    db.expire_all()
+    assert _state(db, account_id).status == "done"
+
+
+def test_failed_pull_requeues_concurrent_redirty(file_db, monkeypatch):
+    db, Factory, account_id = file_db
+    consolidation.mark_dirty(db, account_id, [D])
+    started = threading.Event()
+    release = threading.Event()
+    runs = {"n": 0}
+
+    def boom(db_, acct, d):
+        runs["n"] += 1
+        if runs["n"] == 1:
+            started.set()
+            release.wait(timeout=5)
+            raise RuntimeError("pull failed")
+        row = db_.scalar(
+            select(ConsolidationState).where(
+                ConsolidationState.provider_account_id == acct.id,
+                ConsolidationState.local_date == d,
+            )
+        )
+        row.status = "done"
+        db_.commit()
+        return row
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", boom)
+
+    def drain():
+        s = Factory()
+        try:
+            consolidation.consolidate_due(s)
+        finally:
+            s.close()
+
+    t = threading.Thread(target=drain)
+    t.start()
+    assert started.wait(timeout=5)
+    other = Factory()
+    try:
+        consolidation.mark_dirty(other, account_id, [D])
+        assert _state(other, account_id).status == "running"
+    finally:
+        other.close()
+    release.set()
+    t.join(timeout=5)
+    db.expire_all()
+    # The failed pull re-queued the newer request; the same drain retried it.
+    assert runs["n"] == 2
+    assert _state(db, account_id).status == "done"
+
+
+def test_busy_account_does_not_block_other_accounts(file_db, monkeypatch):
+    db, Factory, account_id = file_db
+    study_id = db.get(Subject, db.get(ProviderAccount, account_id).subject_id).study_id
+    subj = Subject(study_id=study_id, status="registered")
+    db.add(subj)
+    db.flush()
+    other_acct = ProviderAccount(
+        subject_id=subj.id, provider="fitbit_gh", registered=True, access_token="at"
+    )
+    db.add(other_acct)
+    db.commit()
+    consolidation.mark_dirty(db, account_id, [D])
+    consolidation.mark_dirty(db, other_acct.id, [D])
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        s = Factory()
+        try:
+            with account_consolidation_lock(s, account_id, timeout=5):
+                held.set()
+                release.wait(timeout=5)
+        finally:
+            s.close()
+
+    def finish(db_, acct, d):
+        row = db_.scalar(
+            select(ConsolidationState).where(
+                ConsolidationState.provider_account_id == acct.id,
+                ConsolidationState.local_date == d,
+            )
+        )
+        row.status = "done"
+        db_.commit()
+        return row
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", finish)
+    t = threading.Thread(target=holder)
+    t.start()
+    assert held.wait(timeout=5)
+    try:
+        result = consolidation.consolidate_due(db, limit=5)
+        db.expire_all()
+        assert _state(db, account_id).status == "pending"
+        assert _state(db, other_acct.id).status == "done"
+        assert result["done"] == 1
+    finally:
+        release.set()
+        t.join(timeout=5)
+
+
+def test_failure_handler_requeues_when_requested_at_moved(file_db):
+    db, _Factory, account_id = file_db
+    claimed = datetime(2026, 11, 18, 12, 0, 0)
+    db.add(
+        ConsolidationState(
+            provider_account_id=account_id,
+            local_date=D,
+            status="running",
+            requested_at=claimed + timedelta(seconds=2),
+        )
+    )
+    db.commit()
+    row = _state(db, account_id)
+    left = consolidation._record_drain_failure(
+        db,
+        row.id,
+        account_id,
+        D,
+        RuntimeError("pull failed"),
+        claimed_requested_at=claimed,
+    )
+    db.expire_all()
+    assert left == "pending"
+    assert _state(db, account_id).status == "pending"
+
+
+def test_failure_handler_does_not_overwrite_done(file_db):
+    db, Factory, account_id = file_db
+    db.add(ConsolidationState(provider_account_id=account_id, local_date=D, status="done"))
+    db.commit()
+    row = _state(db, account_id)
+    left = consolidation._record_drain_failure(
+        db, row.id, account_id, D, RuntimeError("late failure")
+    )
+    db.expire_all()
+    assert left == "done"
+    assert _state(db, account_id).status == "done"

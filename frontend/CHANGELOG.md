@@ -17,9 +17,14 @@ milestone progress rather than released versions.
   `running`, holds a per-account MariaDB `GET_LOCK` (a process lock on SQLite)
   for the pull, and a failed run leaves a concurrent `done`/`skipped` in place.
   A webhook that arrives while a day is `running` re-queues it after the
-  in-flight pull. Days currently stuck in `error` after a successful concurrent
-  write can be re-queued safely after deploy (`POST /admin/consolidate/run-due`
-  or the nightly job); the stored daily rows are already present.
+  in-flight pull. Status changes use conditional updates so a stale read cannot
+  flip a live `running` day back to `pending`, and a failed pull re-queues a
+  day that was dirtied again. A drain skips an account whose lock is busy
+  instead of waiting on `GET_LOCK`, so overlapping webhook drains do not pin
+  the connection pool. Days currently stuck in `error` after a successful
+  concurrent write can be re-queued safely after deploy
+  (`POST /admin/consolidate/run-due` or the nightly job); the stored daily
+  rows are already present.
 
 ## [0.9.11] — 2026-12-25
 
