@@ -4,6 +4,26 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [0.9.13] — 2026-12-25
+
+### Fixed
+
+- **Consolidation retries MariaDB deadlocks and lock-wait timeouts, and webhook
+  drains can no longer exhaust the backend pool.** After 0.9.12, overlapping
+  drains of *different* accounts still failed on `DELETE FROM health_data_points`
+  with errno 1213 / 1205, and a webhook burst started one background drain per
+  delivery. Each drain holds a session plus a `GET_LOCK` connection, so the
+  pool (size 5 + overflow 10) timed out and a few Google Health callbacks
+  returned HTTP 500. A claimed account-day now retries those lock errors on a
+  fresh session (3 attempts, jittered backoff) and is marked `error` only after
+  the last try. Day rewrites select matching point ids and delete by primary
+  key in small chunks, using a new `(provider_account_id, datatype, local_date)`
+  index, and insert points in a stable order. Webhook handlers record the
+  notification, mark the day dirty, release the request connection, and share
+  a process-wide drain cap (`WEBHOOK_DRAIN_CONCURRENCY`, default 1) that
+  coalesces extra work. A pool timeout on `/webhooks/*` returns 200 so the
+  subscription stays alive; the nightly job re-pulls recent days.
+
 ## [0.9.12] — 2026-12-25
 
 ### Fixed

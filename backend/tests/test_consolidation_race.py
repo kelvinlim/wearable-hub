@@ -17,8 +17,10 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
+import pymysql
 import pytest
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from app import consolidation
@@ -700,3 +702,161 @@ def test_failure_handler_does_not_overwrite_done(file_db):
     db.expire_all()
     assert left == "done"
     assert _state(db, account_id).status == "done"
+
+
+def _mysql_lock_error(errno: int, message: str) -> OperationalError:
+    orig = pymysql.err.OperationalError(errno, message)
+    return OperationalError("DELETE FROM health_data_points WHERE id IN (?)", {}, orig)
+
+
+def test_drain_retries_deadlock_then_succeeds(file_db, monkeypatch):
+    db, _Factory, account_id = file_db
+    consolidation.mark_dirty(db, account_id, [D])
+    calls = {"n": 0}
+
+    def flaky(db_, acct, d):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _mysql_lock_error(1213, "Deadlock found when trying to get lock")
+        row = db_.scalar(
+            select(ConsolidationState).where(
+                ConsolidationState.provider_account_id == acct.id,
+                ConsolidationState.local_date == d,
+            )
+        )
+        row.status = "done"
+        db_.commit()
+        return row
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", flaky)
+    monkeypatch.setattr(consolidation, "_lock_retry_sleep", lambda _attempt: None)
+    result = consolidation.consolidate_due(db)
+    db.expire_all()
+    assert calls["n"] == 2
+    assert _state(db, account_id).status == "done"
+    assert result == {"done": 1, "errors": 0}
+
+
+def test_drain_retries_lock_wait_then_succeeds(file_db, monkeypatch):
+    db, _Factory, account_id = file_db
+    consolidation.mark_dirty(db, account_id, [D])
+    calls = {"n": 0}
+
+    def flaky(db_, acct, d):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise _mysql_lock_error(1205, "Lock wait timeout exceeded")
+        row = db_.scalar(
+            select(ConsolidationState).where(
+                ConsolidationState.provider_account_id == acct.id,
+                ConsolidationState.local_date == d,
+            )
+        )
+        row.status = "done"
+        db_.commit()
+        return row
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", flaky)
+    monkeypatch.setattr(consolidation, "_lock_retry_sleep", lambda _attempt: None)
+    result = consolidation.consolidate_due(db)
+    db.expire_all()
+    assert calls["n"] == 3
+    assert _state(db, account_id).status == "done"
+    assert result["done"] == 1
+    assert result["errors"] == 0
+
+
+def _stamp_requested_at(db, account_id):
+    """SQLite stores CURRENT_TIMESTAMP without microseconds; bind params add .000000.
+
+    Stamp a Python datetime so the failure handler's requested_at match works in tests.
+    """
+    row = _state(db, account_id)
+    row.requested_at = datetime(2026, 11, 18, 8, 0, 0)
+    db.commit()
+
+
+def test_drain_marks_error_only_after_lock_retries_exhausted(file_db, monkeypatch):
+    db, _Factory, account_id = file_db
+    consolidation.mark_dirty(db, account_id, [D])
+    _stamp_requested_at(db, account_id)
+    calls = {"n": 0}
+
+    def always_deadlock(*_a, **_k):
+        calls["n"] += 1
+        raise _mysql_lock_error(1213, "Deadlock found when trying to get lock")
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", always_deadlock)
+    monkeypatch.setattr(consolidation, "_lock_retry_sleep", lambda _attempt: None)
+    result = consolidation.consolidate_due(db)
+    db.expire_all()
+    row = _state(db, account_id)
+    assert calls["n"] == 3
+    assert row.status == "error"
+    assert result["errors"] == 1
+    assert result["done"] == 0
+
+
+def test_drain_does_not_retry_non_lock_errors(file_db, monkeypatch):
+    db, _Factory, account_id = file_db
+    consolidation.mark_dirty(db, account_id, [D])
+    _stamp_requested_at(db, account_id)
+    calls = {"n": 0}
+
+    def boom(*_a, **_k):
+        calls["n"] += 1
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", boom)
+    monkeypatch.setattr(consolidation, "_lock_retry_sleep", lambda _attempt: None)
+    result = consolidation.consolidate_due(db)
+    db.expire_all()
+    assert calls["n"] == 1
+    assert _state(db, account_id).status == "error"
+    assert result["errors"] == 1
+
+
+def test_replace_points_deletes_only_matching_account_day(file_db):
+    db, _Factory, account_id = file_db
+    other_day = date(2026, 11, 19)
+    db.add_all(
+        [
+            HealthDataPoint(
+                provider_account_id=account_id,
+                datatype="heart_rate",
+                local_date=D,
+                point_key="heart_rate|keep-other-type",
+                value=1,
+            ),
+            HealthDataPoint(
+                provider_account_id=account_id,
+                datatype="distance",
+                local_date=D,
+                point_key="distance|keep-other-type",
+                value=2,
+            ),
+            HealthDataPoint(
+                provider_account_id=account_id,
+                datatype="steps",
+                local_date=other_day,
+                point_key="steps|keep-other-date",
+                value=3,
+            ),
+            HealthDataPoint(
+                provider_account_id=account_id,
+                datatype="steps",
+                local_date=D,
+                point_key="steps|delete-me",
+                value=4,
+            ),
+        ]
+    )
+    db.commit()
+    consolidation._replace_points_for_day(db, account_id, "steps", D)
+    db.commit()
+    keys = set(db.scalars(select(HealthDataPoint.point_key)))
+    assert keys == {
+        "heart_rate|keep-other-type",
+        "distance|keep-other-type",
+        "steps|keep-other-date",
+    }

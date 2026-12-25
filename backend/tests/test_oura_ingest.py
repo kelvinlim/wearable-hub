@@ -461,6 +461,9 @@ def client(monkeypatch):
     seed.close()
 
     app.dependency_overrides[get_db] = _db
+    from app.db import get_webhook_db
+
+    app.dependency_overrides[get_webhook_db] = _db
     app.dependency_overrides[get_current_user] = lambda: TestingSession().get(User, su.id)
     app.dependency_overrides[require_superuser] = lambda: TestingSession().get(User, su.id)
 

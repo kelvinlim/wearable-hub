@@ -57,6 +57,16 @@ Stack: **FastAPI + React (Vite) + MariaDB**, Docker Compose. One backend app wit
   (MariaDB `GET_LOCK`; SQLite tests use a process lock) for the pull. A drain failure must
   not overwrite a `done`/`skipped` status written by the winner. `mark_dirty` on a
   `running` day bumps `requested_at` and leaves it running so the finisher can re-queue.
+  MariaDB deadlock (1213) and lock-wait timeout (1205) retry the claimed day on a fresh
+  session (default 3 attempts, jittered backoff); mark `error` only after retries are
+  exhausted. Day rewrites of `health_data_points` select ids for
+  `(account, datatype, local_date)` and delete by primary key in chunks — do not range-delete
+  on the secondary date/datatype indexes.
+- **Cap webhook-triggered drains.** Each drain holds a session plus a `GET_LOCK` connection.
+  Unbounded `BackgroundTasks` drains exhausted the backend pool. Webhook handlers record the
+  notification, `mark_dirty`, close the request session, then call `run_due_background`,
+  which admits at most `WEBHOOK_DRAIN_CONCURRENCY` drains (default 1) and coalesces the rest.
+  `/webhooks/*` returns 200 on pool timeout so Google does not disable the subscription.
 
 ## Google Health API reference
 

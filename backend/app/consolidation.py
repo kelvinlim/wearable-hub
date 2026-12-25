@@ -20,6 +20,8 @@ no raw points — only the daily summary.
 """
 
 import logging
+import random
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -52,6 +54,14 @@ from app.pull_errors import is_lock_wait_error, safe_exc_summary
 log = logging.getLogger(__name__)
 _TIMEOUT = 30.0
 _BASE = fitbit_gh.HEALTH_API_BASE
+_POINT_DELETE_CHUNK = 200
+_LOCK_RETRY_BASE_SECONDS = 0.2
+
+# Process-wide gate for webhook-triggered drains. Scheduler / nightly / admin
+# drains call consolidate_due directly and are not counted here.
+_webhook_drain_mu = threading.Lock()
+_webhook_drain_inflight = 0
+_webhook_drain_rerun = False
 
 
 # --- per-dataType configuration -------------------------------------------------
@@ -708,19 +718,45 @@ def _upsert_value_bucket(
     row.payload = payload
 
 
+def _sorted_data_points(points: list[dict], read_id: str) -> list[dict]:
+    """Stable insert order so concurrent rewrites take unique-index locks in one direction."""
+
+    def _key(dp: dict) -> tuple[str, str]:
+        name = dp.get("name") if isinstance(dp.get("name"), str) else ""
+        vo = dp.get(read_id) if isinstance(dp.get(read_id), dict) else {}
+        start, _end, _off = _point_interval(dp, vo)
+        return (name, start.isoformat() if start else "")
+
+    return sorted(points, key=_key)
+
+
 def _replace_points_for_day(db: Session, account_id: int, datatype: str, d: date) -> None:
     """Delete existing intraday points for (account, datatype, local day) before re-inserting.
 
     Makes consolidation self-cleaning across granularity changes (e.g. switching raw 1-min steps to
-    5-min buckets, or disabling intraday) and keeps re-runs idempotent."""
-    db.execute(
-        delete(HealthDataPoint).where(
+    5-min buckets, or disabling intraday) and keeps re-runs idempotent.
+
+    Selects matching primary keys (account + datatype + day, id order) and deletes those
+    ids in small chunks. A range DELETE on the secondary `local_date` / `datatype` indexes
+    can gap-lock other accounts' rows under MariaDB REPEATABLE READ.
+    """
+    id_stmt = (
+        select(HealthDataPoint.id)
+        .where(
             HealthDataPoint.provider_account_id == account_id,
             HealthDataPoint.datatype == datatype,
             HealthDataPoint.local_date == d,
         )
+        .order_by(HealthDataPoint.id)
     )
-    db.flush()
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name != "sqlite":
+        id_stmt = id_stmt.with_for_update()
+    ids = list(db.scalars(id_stmt))
+    for i in range(0, len(ids), _POINT_DELETE_CHUNK):
+        chunk = ids[i : i + _POINT_DELETE_CHUNK]
+        db.execute(delete(HealthDataPoint).where(HealthDataPoint.id.in_(chunk)))
+        db.flush()
 
 
 def _upsert_paired_device(db: Session, account_id: int, dev: dict) -> None:
@@ -814,9 +850,10 @@ def consolidate_day(db: Session, account: ProviderAccount, d: date) -> Consolida
     they must already be revoked, so this is belt-and-suspenders against a leftover dirty day.
 
     Serialized per provider account so overlapping webhook drains, the scheduler, the
-    nightly job, and on-demand pulls cannot rewrite `health_data_points` at the same time."""
+    nightly job, and on-demand pulls cannot rewrite `health_data_points` at the same time.
+    Deadlocks and lock-wait timeouts retry on a fresh session before the day is marked error."""
     with account_consolidation_lock(db, account.id):
-        return _consolidate_day_locked(db, account, d)
+        return run_with_lock_retry(db, account, d, _consolidate_day_locked)
 
 
 def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> ConsolidationState:
@@ -905,6 +942,7 @@ def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> C
             points = pull_points(
                 token, spec.read_id, d, page_size=spec.page_size, filterable=spec.filterable
             )
+            points = _sorted_data_points(points, spec.read_id)
             point_count += len(points)
             for dp in points:
                 _upsert_point(db, account.id, name, d, dp)
@@ -1052,6 +1090,7 @@ def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> C
                     point_count += len(buckets)
                     metrics.setdefault("intraday", {})[dt] = len(buckets)
                 else:
+                    pts = _sorted_data_points(pts, read_id)
                     for dp in pts:
                         _upsert_sample_point(db, account.id, dt, value_key, scalar_key, d, dp)
                     point_count += len(pts)
@@ -1306,6 +1345,91 @@ def _record_drain_failure(
     return fresh.status if fresh is not None else "missing"
 
 
+def _lock_retry_attempts() -> int:
+    try:
+        n = int(get_settings().consolidate_lock_retry_attempts)
+    except (TypeError, ValueError):
+        n = 3
+    return max(1, n)
+
+
+def _lock_retry_sleep(attempt: int) -> None:
+    """Jittered backoff after a failed attempt (`attempt` is 1-based)."""
+    delay = _LOCK_RETRY_BASE_SECONDS * attempt + random.uniform(0, _LOCK_RETRY_BASE_SECONDS)
+    time.sleep(delay)
+
+
+def _session_like(db: Session) -> Session:
+    """Fresh session on the same engine as `db` (tests do not use SessionLocal)."""
+    return Session(bind=db.get_bind(), autoflush=False, expire_on_commit=True)
+
+
+def run_with_lock_retry(db: Session, account: ProviderAccount, d: date, locked_fn) -> ConsolidationState:
+    """Run a locked consolidate body; retry MariaDB 1213/1205 on a fresh session.
+
+    The caller holds the per-account lock and, on the drain path, has already claimed
+    the queue row (`running`). Retries keep that claim. Status is marked `error` only
+    after the caller sees the last failure.
+    """
+    account_id = account.id
+    attempts = _lock_retry_attempts()
+    session = db
+    extra: Session | None = None
+    try:
+        for attempt in range(1, attempts + 1):
+            try:
+                acct = account if session is db else session.get(ProviderAccount, account_id)
+                if acct is None:
+                    raise RuntimeError("provider account disappeared during consolidation retry")
+                result = locked_fn(session, acct, d)
+                if extra is None:
+                    return result
+                state_id = result.id
+                extra.close()
+                extra = None
+                db.expire_all()
+                row = db.get(ConsolidationState, state_id)
+                if row is None:
+                    raise RuntimeError("consolidation state disappeared after retry")
+                return row
+            except Exception as exc:
+                try:
+                    session.rollback()
+                except Exception:  # noqa: BLE001 — connection may already be invalid
+                    pass
+                if extra is not None:
+                    extra.close()
+                    extra = None
+                    session = db
+                if not is_lock_wait_error(exc) or attempt == attempts:
+                    raise
+                log.warning(
+                    "consolidate lock retry account_id=%s date=%s attempt=%s/%s summary=%s",
+                    account_id,
+                    d.isoformat(),
+                    attempt,
+                    attempts,
+                    safe_exc_summary(exc),
+                )
+                _lock_retry_sleep(attempt)
+                extra = _session_like(db)
+                session = extra
+        raise RuntimeError("consolidation retry loop exited without a result")
+    finally:
+        if extra is not None:
+            extra.close()
+
+
+def _run_claimed_day(db: Session, account: ProviderAccount, local_date: date) -> ConsolidationState:
+    if account.provider == "oura":
+        from app import oura_ingest  # local import: oura_ingest imports this module
+
+        locked_fn = oura_ingest._consolidate_day_locked
+    else:
+        locked_fn = _consolidate_day_locked
+    return run_with_lock_retry(db, account, local_date, locked_fn)
+
+
 def consolidate_due(db: Session, limit: int = 50) -> dict:
     """Drain pending consolidation_state rows. Returns {done, errors}.
 
@@ -1364,11 +1488,7 @@ def consolidate_due(db: Session, limit: int = 50) -> dict:
                 if not _claim_pending_row(db, state_id):
                     continue
                 try:
-                    if account.provider == "oura":
-                        from app import oura_ingest  # local import: oura_ingest imports this module
-                        result = oura_ingest._consolidate_day_locked(db, account, local_date)
-                    else:
-                        result = _consolidate_day_locked(db, account, local_date)
+                    result = _run_claimed_day(db, account, local_date)
                     _requeue_if_rerun_requested(db, state_id, claimed_requested_at)
                     done += result.status == "done"
                     errors += result.status == "error"
@@ -1393,10 +1513,58 @@ def consolidate_due(db: Session, limit: int = 50) -> dict:
     return {"done": done, "errors": errors}
 
 
-def run_due_background() -> None:
-    """Drain pending days in a fresh session — safe to schedule from a request BackgroundTask."""
+def _webhook_drain_cap() -> int:
+    try:
+        n = int(get_settings().webhook_drain_concurrency)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, n)
+
+
+def reset_webhook_drain_gate() -> None:
+    """Clear process-wide webhook drain counters. Tests only."""
+    global _webhook_drain_inflight, _webhook_drain_rerun
+    with _webhook_drain_mu:
+        _webhook_drain_inflight = 0
+        _webhook_drain_rerun = False
+
+
+def _drain_once() -> None:
     db = SessionLocal()
     try:
         consolidate_due(db)
     finally:
         db.close()
+
+
+def run_due_background() -> None:
+    """Drain pending days in a fresh session — safe to schedule from a request BackgroundTask.
+
+    Caps concurrent webhook drains in this process (`WEBHOOK_DRAIN_CONCURRENCY`, default 1).
+    A webhook that arrives while the cap is full sets a rerun flag and returns without
+    taking a pool connection; the in-flight drain runs another pass afterwards.
+    """
+    global _webhook_drain_inflight, _webhook_drain_rerun
+    cap = _webhook_drain_cap()
+    with _webhook_drain_mu:
+        if _webhook_drain_inflight >= cap:
+            _webhook_drain_rerun = True
+            return
+        _webhook_drain_inflight += 1
+    try:
+        while True:
+            with _webhook_drain_mu:
+                _webhook_drain_rerun = False
+            _drain_once()
+            with _webhook_drain_mu:
+                if not _webhook_drain_rerun:
+                    break
+    finally:
+        restart = False
+        with _webhook_drain_mu:
+            _webhook_drain_inflight -= 1
+            if _webhook_drain_rerun and _webhook_drain_inflight < cap:
+                _webhook_drain_rerun = False
+                restart = True
+        if restart:
+            run_due_background()
