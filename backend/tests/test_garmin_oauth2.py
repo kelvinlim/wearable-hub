@@ -465,6 +465,24 @@ def test_fresh_token_skips_refresh_outside_skew_and_keeps_token_if_omitted(db, m
     )
     assert fresh_access_token(db, acct) == "at4"
 
+    still_valid = datetime.utcnow() + timedelta(hours=5)
+    soon = (datetime.utcnow() + timedelta(hours=1)).isoformat(timespec="seconds")
+    acct.access_token = "at5"
+    acct.refresh_token = "rt5"
+    acct.token_expires_at = still_valid
+    acct.raw_token_json = {"oauth_version": 2, "refresh_token_expires_at": soon}
+    db.commit()
+    monkeypatch.setattr(
+        "app.garmin_tokens.garmin.refresh",
+        lambda rt: TokenResult(
+            access_token="at6", refresh_token="rt6", expires_at=None,
+            scope=None, provider_user_id=None,
+            raw={"access_token": "at6", "refresh_token": "rt6", "oauth_version": 2},
+        ),
+    )
+    assert fresh_access_token(db, acct) == "at6"
+    assert acct.token_expires_at == still_valid
+
 
 def test_reload_sees_tokens_rotated_by_another_session(db, monkeypatch):
     """A session that already loaded the row must re-read after another writer rotates."""

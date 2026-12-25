@@ -171,13 +171,25 @@ def fresh_access_token(db: Session, account: ProviderAccount, *, force: bool = F
     if res.expires_at is not None:
         account.token_expires_at = res.expires_at
     else:
-        # The previous timestamp is why this refresh ran. Keeping it would leave the
-        # new access token inside the skew and rotate the refresh token on every use.
-        account.token_expires_at = None
-        log.warning(
-            "Garmin refresh for account %s omitted expires_in; clearing token_expires_at",
-            account.id,
-        )
+        now = datetime.utcnow()
+        skew = timedelta(seconds=max(0, int(get_settings().garmin_refresh_skew_seconds)))
+        previous = account.token_expires_at
+        if previous is not None and previous > now + skew:
+            # Refresh ran because the refresh token is near expiry. The access token
+            # is still outside its own skew, so keep that deadline rather than
+            # forgetting when the new token should be treated as due.
+            log.warning(
+                "Garmin refresh for account %s omitted expires_in; keeping the still-valid expiry",
+                account.id,
+            )
+        else:
+            # An elapsed or in-skew timestamp would make the new access token look
+            # due immediately and rotate the refresh token on every later use.
+            account.token_expires_at = None
+            log.warning(
+                "Garmin refresh for account %s omitted expires_in; clearing token_expires_at",
+                account.id,
+            )
     raw = dict(res.raw or {})
     prev = account.raw_token_json if isinstance(account.raw_token_json, dict) else {}
     for key in _RETAINED_RAW_KEYS:

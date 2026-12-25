@@ -37,8 +37,9 @@ milestone progress rather than released versions.
   backfill ignores revoked rows that kept `provider_user_id`, and push matching
   prefers the registered row. The permissions webhook re-reads `raw_token_json`
   under lock so it cannot clobber refresh bookkeeping, and a first-seen `userId`
-  bind survives that reload. A refresh that omits `expires_in` clears the old
-  expiry so the new access token is not treated as still due.
+  bind survives that reload. A refresh that omits `expires_in` clears an elapsed
+  expiry so the new access token is not treated as still due, and keeps a
+  still-valid expiry when refresh ran only because the refresh token was near.
 
 ## [0.9.10] — 2026-12-14
 
