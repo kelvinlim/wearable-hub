@@ -428,8 +428,8 @@ def test_consolidate_due_dispatches_by_provider(db, monkeypatch):
             return row
         return run
 
-    monkeypatch.setattr(oura_ingest, "consolidate_day", _fake("oura"))
-    monkeypatch.setattr(consolidation, "consolidate_day", _fake("google"))
+    monkeypatch.setattr(oura_ingest, "_consolidate_day_locked", _fake("oura"))
+    monkeypatch.setattr(consolidation, "_consolidate_day_locked", _fake("google"))
     result = consolidation.consolidate_due(db)
     assert result == {"done": 2, "errors": 0}
     assert ("oura", oura_acct.id) in calls

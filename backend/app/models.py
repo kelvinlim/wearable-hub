@@ -348,6 +348,8 @@ class ConsolidationState(Base):
 
     Webhooks mark days `pending`; the background drain / nightly job / on-demand endpoint
     process them. Survives restarts so no day is lost if a background task dies.
+    A drain claims a row as `running` before pulling so overlapping workers cannot
+    consolidate the same day at once. Status values: pending, running, done, error, skipped.
     """
 
     __tablename__ = "consolidation_state"

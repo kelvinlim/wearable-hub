@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.consol_lock import account_consolidation_lock
 from app.consolidation import (
     _get_or_create_state,
     _outside_collection_window,
@@ -314,6 +315,11 @@ def local_today_yesterday(db: Session, account: ProviderAccount) -> set[date]:
 def consolidate_day(db: Session, account: ProviderAccount, d: date) -> ConsolidationState:
     """Pull + aggregate one Oura subject-day into `daily_health` (+ intraday points).
     Idempotent; same state machine and collection-window semantics as the Google path."""
+    with account_consolidation_lock(db, account.id):
+        return _consolidate_day_locked(db, account, d)
+
+
+def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> ConsolidationState:
     state = _get_or_create_state(db, account.id, d)
     if _subject_is_archived(account.subject):
         state.status, state.detail, state.completed_at = (
