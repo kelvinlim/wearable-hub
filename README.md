@@ -30,7 +30,7 @@ reviewing collected data.
 | Provider | Auth | Data delivery |
 |----------|------|---------------|
 | **Fitbit** (via Google Health API) | Google OAuth 2.0 + PKCE, refresh tokens | Subscriber endpoint + per-user subscriptions → webhooks |
-| **Garmin** | OAuth **1.0a** by default (`GARMIN_AUTH_MODE=oauth1`). OAuth **2.0 + PKCE** and rotating refresh when set to `oauth2` (off until Garmin converts the portal app) | Push webhooks (~16 POST endpoints) |
+| **Garmin** | OAuth **1.0a** by default (`GARMIN_AUTH_MODE=oauth1`). OAuth **2.0 + PKCE** and rotating refresh when set to `oauth2`. Garmin converted the portal app on 2026-12-09; production stays on `oauth1` until that setting is flipped | Push webhooks (~16 POST endpoints) |
 
 Garmin and Fitbit use genuinely different OAuth protocols, so each gets its own provider
 module — but they share one study/subject model, one webhook ingestion path, one DB, and

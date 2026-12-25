@@ -5,8 +5,11 @@ for the Garmin auth cutover.
 
 **Implementation status.** The OAuth 2.0 path is in the tree behind
 `GARMIN_AUTH_MODE` (default **`oauth1`**). Production enroll, push, backfill, and
-deregister stay on OAuth 1 until that variable is set to `oauth2` after Garmin
-converts the portal app. Operator steps:
+deregister stay on OAuth 1 until that variable is set to `oauth2`. Garmin
+confirmed on **2026-12-09** that the portal app is converted: the OAuth2 client
+secret is on the Apps tab, existing OAuth1 tokens keep working, new users must
+use OAuth2, and the User Access Token will no longer appear in PING/PUSH
+notifications. Operator steps:
 [garmin-oauth2-cutover.md](garmin-oauth2-cutover.md).
 
 Shipped in code, still unconfirmed live:
@@ -26,14 +29,16 @@ Shipped in code, still unconfirmed live:
 - `python -m app.garmin_oauth_migrate` and superuser
   `POST /admin/garmin/oauth2/user-ids` and `/exchange` (dry-run by default).
 
-Still blocked on Garmin or a device. Do not treat these as done:
+Still blocked on a live device or an operator cutover. Do not treat these as done:
 
-- Portal conversion and the OAuth2 client secret. `client_id` vs consumer key
-  is unconfirmed; empty `GARMIN_CLIENT_ID` falls back to the consumer key.
+- Portal conversion is done (2026-12-09). `client_id` vs consumer key is still
+  unconfirmed until the Apps tab is read; empty `GARMIN_CLIENT_ID` falls back
+  to the consumer key. Copy the secret from the tab into host `.env` only —
+  never into the repo.
 - Live `expires_in`, token host, refresh rotation, token-exchange request body
   and response keys, permissions JSON, and `userPermissionsChange` shape.
   Parsers log keys only and are marked `TODO(garmin-oauth2)`.
-- Phase 0 inventory, the support email, and the Phase 7 image restart.
+- Phase 0 inventory and the Phase 7 image restart / mode flip.
 - Deleting the OAuth1 callback branch after 2026-12-31.
 
 **Hard deadline:** Garmin retires OAuth 1.0 on **2026-12-31**. A Garmin device is
@@ -412,10 +417,12 @@ These are blocking and do **not** need a watch.
    - Please convert the app(s) to OAuth 2.
    - Confirm: existing OAuth1 users/tokens keep working; new OAuth2 secret
      appears on the developer portal Apps tab.
-3. **Wait for support** to confirm conversion.
+3. **Conversion confirmed 2026-12-09.** Existing OAuth1 tokens keep working;
+   new users must use OAuth2; UAT will no longer appear in PING/PUSH.
 4. **Portal Apps tab:** copy the new OAuth2 secret. Confirm whether
    `client_id` equals the existing consumer key or is a new value
-   (**unknown** until we see the tab — do not assume).
+   (**unknown** until we see the tab — do not assume). Put the secret in
+   host `.env` only.
 5. **Redirect URI** must remain exactly
 
    `https://lnpitask.umn.edu/wearable/enroll/callback`

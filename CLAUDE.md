@@ -135,8 +135,10 @@ Restricted-scope review.
 
 - **Garmin provider (push model).** Second provider. **Default auth is still OAuth 1.0a**
   (`GARMIN_AUTH_MODE=oauth1`, `app/providers/garmin.py`, `requests-oauthlib`) — no refresh,
-  no subscription API. **OAuth 2.0 PKCE is implemented beside it** and stays off until
-  Garmin converts the portal app: set `GARMIN_AUTH_MODE=oauth2` (client id/secret, diauth
+  no subscription API. **OAuth 2.0 PKCE is implemented beside it.** Garmin converted the
+  portal app on 2026-12-09 (OAuth2 secret on the Apps tab; existing OAuth1 tokens keep
+  working; new users must use OAuth2; UAT no longer appears in PING/PUSH). Production
+  stays on `oauth1` until `GARMIN_AUTH_MODE=oauth2` is set (client id/secret, diauth
   token URL). OAuth2 refresh tokens rotate and are committed before the next call
   (`app/garmin_tokens.py`); a scheduler sweep refreshes idle PUSH accounts. Per-row
   `raw_token_json.oauth_version` picks Bearer vs HMAC so mixed rows work during the

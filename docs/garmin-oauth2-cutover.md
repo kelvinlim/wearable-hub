@@ -1,9 +1,22 @@
 # Garmin OAuth 2 cutover runbook
 
-The OAuth 2.0 (PKCE) code is deployed **dark**. `GARMIN_AUTH_MODE` defaults to
+The OAuth 2.0 (PKCE) code ships **dark**. `GARMIN_AUTH_MODE` defaults to
 `oauth1`, so enroll, push, backfill, and deregister keep using the current
-3-legged flow until you change that one setting. Do this only after Garmin
-has converted the portal app and the Apps tab shows an OAuth2 client secret.
+3-legged flow until you change that one setting.
+
+Garmin confirmed on **2026-12-09** that this Connect Developer app has been
+converted to OAuth2:
+
+- The new OAuth2 client secret is on the developer portal **Apps** tab.
+- Existing OAuth1 tokens keep working.
+- New users must use OAuth2.
+- The User Access Token will no longer appear in PING/PUSH notifications
+  (this app already matches pushes on Garmin `userId`).
+
+Copy `client_id` and the new secret from the Apps tab into the host `.env`
+when you are ready to cut over. Do not put those values in the repo. Leave
+`GARMIN_AUTH_MODE` at `oauth1` until that env change, the image rebuild, and
+the backend + scheduler restart are done together.
 
 Background and open questions (token host, `expires_in`, token-exchange JSON,
 permissions payload) are in
@@ -11,23 +24,22 @@ permissions payload) are in
 still marked `TODO(garmin-oauth2)` in `backend/app/providers/garmin.py` needs a
 live response before the parser is tightened.
 
-## 1. Before Garmin converts the app
+## 1. Before flipping `GARMIN_AUTH_MODE`
 
-These steps work on the default `oauth1` mode. Token-exchange will fail until
-the app is OAuth2-enabled — do not run it yet.
+These steps work on the default `oauth1` mode. Conversion is done, but
+production should stay on `oauth1` until the env, rebuild, and restart in
+section 2.
 
-1. Email `connect-support@developer.garmin.com` and ask them to convert the
-   Connect Developer app (PUSH, not PING). Ask them to confirm that existing
-   OAuth1 users keep working and that the new secret shows on the Apps tab.
+1. On the portal Apps tab, copy `client_id` and the new OAuth2 client secret.
    Note whether `client_id` is the existing consumer key or a new value.
-2. Confirm the portal OAuth callback and prod `GARMIN_OAUTH_REDIRECT_URI` are
+   Confirm the portal OAuth callback and prod `GARMIN_OAUTH_REDIRECT_URI` are
    both exactly:
 
    `https://lnpitask.umn.edu/wearable/enroll/callback`
 
    The config default now matches that URI. Set the env var explicitly anyway
    so a default change is not load-bearing.
-3. On prod MariaDB, inventory Garmin rows:
+2. On prod MariaDB, inventory Garmin rows:
 
    ```sql
    SELECT registered,
@@ -39,7 +51,7 @@ the app is OAuth2-enabled — do not run it yet.
    GROUP BY 1, 2, 3;
    ```
 
-4. Backfill any null `provider_user_id` while OAuth1 `GET /user/id` still works.
+3. Backfill any null `provider_user_id` while OAuth1 `GET /user/id` still works.
    Rebuild/restart the backend first if this code is not in the running image
    yet (`sudo -E podman build -t localhost/wearable-backend:latest ./backend`,
    then `sudo systemctl restart wearable-backend.service`). Then, inside the
@@ -53,12 +65,12 @@ the app is OAuth2-enabled — do not run it yet.
    A userId already stored on another Garmin row stops the batch and does not
    write that row. Fix the collision by hand, then re-run. A row with no tokens
    and no userId cannot be exchanged; mint a new entry code and have the
-   subject re-consent after step 2.
+   subject re-consent after the mode switch.
 
    The same dry-run is `POST /admin/garmin/oauth2/user-ids` (superuser; dry-run
    is the default). `?dry_run=false` runs it.
 
-## 2. Env to set after Garmin converts the app
+## 2. Env to set for the OAuth2 cutover
 
 Put these in the host `.env` that both Quadlets load
 (`deploy/quadlet/wearable-backend.container` and `wearable-scheduler.container`
@@ -68,7 +80,7 @@ through 2026-12-31 — token-exchange is signed with them.
 ```bash
 GARMIN_AUTH_MODE=oauth2
 GARMIN_CLIENT_ID=          # value shown on the portal Apps tab
-GARMIN_CLIENT_SECRET=      # the new OAuth2 secret (does not exist before conversion)
+GARMIN_CLIENT_SECRET=      # the new OAuth2 secret from the Apps tab
 GARMIN_OAUTH_REDIRECT_URI=https://lnpitask.umn.edu/wearable/enroll/callback
 ```
 
@@ -108,6 +120,10 @@ OAuth2 handshake (`code` + `state` on a garmin row) still completes if you
 switch back. Outbound calls follow each row's own token version
 (`raw_token_json.oauth_version`), so mixed rows work during the 30-day overlap.
 
+New enrolls after conversion must use OAuth2. Leaving production on
+`GARMIN_AUTH_MODE=oauth1` after this code is deployed will keep starting the
+old handshake for new subjects.
+
 ## 3. Exchange existing subjects
 
 Garmin's cap is 200 requests/minute. The tool stays at or under that (default
@@ -122,7 +138,7 @@ sudo podman exec wearable-backend python -m app.garmin_oauth_migrate exchange --
 sudo podman exec wearable-backend python -m app.garmin_oauth_migrate exchange
 ```
 
-Rows with a null `provider_user_id` are skipped — finish step 1.4 first.
+Rows with a null `provider_user_id` are skipped — finish step 1.3 first.
 Superuser HTTP equivalents: `POST /admin/garmin/oauth2/exchange` (dry-run) and
 `POST /admin/garmin/oauth2/exchange?dry_run=false`. Prefer the CLI when the
 cohort is large enough that a proxy might time out; a timed-out CLI or HTTP
@@ -150,7 +166,7 @@ on a throwaway subject, after `GARMIN_AUTH_MODE=oauth2` is live.
 | 1 | New enroll | Consent page is `oauth2Confirm`. Callback has `code` and `state` only. Row is `registered`, `token_expires_at` is set, `refresh_token` is set, `provider_user_id` is set, `raw_token_json.oauth_version` is 2, and `expires_in` is in that JSON. Note the live `expires_in` and token host in the migration plan. |
 | 2 | Bad entry code | Invalid, already-registered, and archived codes still show the existing enroll errors. |
 | 3 | Refresh | Set `token_expires_at` inside the 600s skew (or wait). The next backfill, staff revoke, or scheduler tick stores a **new** refresh token and a later expiry. |
-| 4 | Push | Sync the watch. `POST /webhooks/garmin/dailies` returns 200, `health_data` lands, `daily_health` updates, and the row matches on `userId`. Note whether the body still has `userId` and whether a user-access-token field disappeared. |
+| 4 | Push | Sync the watch. `POST /webhooks/garmin/dailies` returns 200, `health_data` lands, `daily_health` updates, and the row matches on `userId`. Confirm the body has `userId` and no user-access-token field. |
 | 5 | Disconnect inbound | Revoke in Garmin Connect. `deregistrations` sets `registered=0`, clears tokens, keeps `provider_user_id`. |
 | 6 | Disconnect outbound | Staff revoke calls Bearer `DELETE /user/registration` and then clears the row. A second delete is 404. |
 | 7 | Permissions | After enroll, `raw_token_json.permissions` holds the `GET /user/permissions` body. If you can toggle a permission, `userPermissionsChange` is stored on the row and does **not** revoke. Log the keys. |

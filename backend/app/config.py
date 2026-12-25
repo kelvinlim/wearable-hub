@@ -10,7 +10,7 @@ class Settings(BaseSettings):
 
     # --- App ---
     app_name: str = "Wearable Hub"
-    app_version: str = "0.9.10"  # keep in sync with backend/pyproject.toml + frontend/package.json
+    app_version: str = "0.9.11"  # keep in sync with backend/pyproject.toml + frontend/package.json
     environment: str = "dev"  # dev | prod
 
     # Public URL path prefix the app is served under on the host (e.g. "/wearable" on lnpitask,
@@ -62,9 +62,9 @@ class Settings(BaseSettings):
     garmin_request_token_url: str = "https://connectapi.garmin.com/oauth-service/oauth/request_token"
     garmin_authorize_url: str = "https://connect.garmin.com/oauthConfirm"
     garmin_access_token_url: str = "https://connectapi.garmin.com/oauth-service/oauth/access_token"
-    # OAuth2. client_id may be the consumer key or a new portal value — unconfirmed until
-    # Garmin converts the app. Empty GARMIN_CLIENT_ID falls back to the consumer key
-    # (see providers/garmin.py). The secret is new and only exists after conversion.
+    # OAuth2. Garmin converted the portal app on 2026-12-09; copy client_id and the
+    # new secret from the Apps tab. client_id may be the consumer key or a new value.
+    # Empty GARMIN_CLIENT_ID falls back to the consumer key (see providers/garmin.py).
     garmin_client_id: str = ""
     garmin_client_secret: str = ""
     garmin_oauth2_authorize_url: str = "https://connect.garmin.com/oauth2Confirm"
