@@ -1106,7 +1106,10 @@ def mark_dirty(db: Session, account_id: int, dates) -> int:
     n = 0
     for d in dates:
         for _attempt in range(4):
-            db.expire_all()
+            # End the current snapshot before each read. MariaDB REPEATABLE READ
+            # would otherwise keep showing the status from the first SELECT, so a
+            # failed conditional UPDATE could retry against a stale `done`/`error`.
+            db.commit()
             row = db.scalar(
                 select(ConsolidationState)
                 .where(
@@ -1117,17 +1120,17 @@ def mark_dirty(db: Session, account_id: int, dates) -> int:
             )
             if row is None:
                 try:
-                    with db.begin_nested():
-                        db.add(
-                            ConsolidationState(
-                                provider_account_id=account_id,
-                                local_date=d,
-                                status="pending",
-                            )
+                    db.add(
+                        ConsolidationState(
+                            provider_account_id=account_id,
+                            local_date=d,
+                            status="pending",
                         )
-                        db.flush()
+                    )
+                    db.commit()
                     break
                 except IntegrityError:
+                    db.rollback()
                     continue
             if row.status == "pending":
                 break
@@ -1150,11 +1153,10 @@ def mark_dirty(db: Session, account_id: int, dates) -> int:
                     )
                     .values(status="pending", completed_at=None, requested_at=bumped)
                 )
+            db.commit()
             if result.rowcount == 1:
                 break
-            db.expire_all()
         n += 1
-    db.commit()
     return n
 
 
@@ -1247,48 +1249,61 @@ def _record_drain_failure(
     """
     db.rollback()
     log.exception("consolidate_day failed for acct %s %s", account_id, local_date)
-    db.commit()
-    fresh = _fresh_state_row(db, state_id)
-    if fresh is None:
-        return "missing"
-    if fresh.status in ("done", "skipped"):
-        log.warning(
-            "consolidate_day failed after concurrent success acct %s %s; keeping status=%s",
-            account_id,
-            local_date,
-            fresh.status,
-        )
-        return fresh.status
-    if fresh.status == "pending":
-        return "pending"
-    if fresh.status != "running":
-        return fresh.status
-    redirty = (
-        claimed_requested_at is not None
-        and fresh.requested_at is not None
-        and fresh.requested_at > claimed_requested_at
-    )
-    if isinstance(exc, ConsolidationLockTimeout) or redirty:
-        db.execute(
-            update(ConsolidationState)
-            .where(
-                ConsolidationState.id == state_id,
-                ConsolidationState.status == "running",
-            )
-            .values(status="pending", detail=None, completed_at=None)
-        )
+    for _attempt in range(4):
         db.commit()
-        return "pending"
-    db.execute(
-        update(ConsolidationState)
-        .where(
+        fresh = _fresh_state_row(db, state_id)
+        if fresh is None:
+            return "missing"
+        if fresh.status in ("done", "skipped"):
+            log.warning(
+                "consolidate_day failed after concurrent success acct %s %s; keeping status=%s",
+                account_id,
+                local_date,
+                fresh.status,
+            )
+            return fresh.status
+        if fresh.status == "pending":
+            return "pending"
+        if fresh.status != "running":
+            return fresh.status
+        redirty = (
+            claimed_requested_at is not None
+            and fresh.requested_at is not None
+            and fresh.requested_at > claimed_requested_at
+        )
+        if isinstance(exc, ConsolidationLockTimeout) or redirty:
+            result = db.execute(
+                update(ConsolidationState)
+                .where(
+                    ConsolidationState.id == state_id,
+                    ConsolidationState.status == "running",
+                )
+                .values(status="pending", detail=None, completed_at=None)
+            )
+            db.commit()
+            if result.rowcount == 1:
+                return "pending"
+            continue
+        # Match the requested_at we just read so a webhook bump between the read
+        # and this write cannot be stored as `error`.
+        error_where = [
             ConsolidationState.id == state_id,
             ConsolidationState.status == "running",
+        ]
+        if fresh.requested_at is None:
+            error_where.append(ConsolidationState.requested_at.is_(None))
+        else:
+            error_where.append(ConsolidationState.requested_at == fresh.requested_at)
+        result = db.execute(
+            update(ConsolidationState)
+            .where(*error_where)
+            .values(status="error", detail=str(exc)[:500])
         )
-        .values(status="error", detail=str(exc)[:500])
-    )
-    db.commit()
-    return "error"
+        db.commit()
+        if result.rowcount == 1:
+            return "error"
+    fresh = _fresh_state_row(db, state_id)
+    return fresh.status if fresh is not None else "missing"
 
 
 def consolidate_due(db: Session, limit: int = 50) -> dict:

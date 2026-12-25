@@ -380,6 +380,39 @@ def test_consolidate_lock_wait_is_503_and_omits_token_params(ctx, monkeypatch, c
     assert "Internal Server Error" not in r.text
 
 
+def test_persist_day_error_does_not_overwrite_done(ctx):
+    as_user, ids, Session = ctx
+    admin = as_user(ids["admin"])
+    subj = _add_subject(admin, ids["study"])
+    db = Session()
+    from app.models import ProviderAccount, Subject
+
+    acct = db.scalar(select(ProviderAccount).where(ProviderAccount.subject_id == subj["id"]))
+    if acct is None:
+        subj_row = db.get(Subject, subj["id"])
+        acct = ProviderAccount(subject_id=subj_row.id, provider="fitbit_gh", registered=True)
+        db.add(acct)
+        db.commit()
+        db.refresh(acct)
+    db.add(
+        ConsolidationState(
+            provider_account_id=acct.id,
+            local_date=date(2026, 10, 24),
+            status="done",
+        )
+    )
+    db.commit()
+    pull_errors.persist_day_error(db, acct.id, date(2026, 10, 24), "unexpected", "abcd1234")
+    row = db.scalar(
+        select(ConsolidationState).where(
+            ConsolidationState.provider_account_id == acct.id,
+            ConsolidationState.local_date == date(2026, 10, 24),
+        )
+    )
+    assert row.status == "done"
+    db.close()
+
+
 def test_consolidate_account_lock_timeout_does_not_mark_day_error(ctx, monkeypatch):
     from app.consol_lock import ConsolidationLockTimeout
 

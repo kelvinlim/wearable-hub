@@ -275,18 +275,30 @@ def persist_day_error(db: Session, account_id: int, d: date, reason: str, error_
     Swallows persistence failures — the HTTP error is the researcher-facing signal.
     Detail is reason + ref only (no exception text).
     """
+    from sqlalchemy import update
+
     from app.consolidation import _get_or_create_state
+    from app.models import ConsolidationState
 
     try:
         row = _get_or_create_state(db, account_id, d)
-        # A concurrent drain may already have finished this day, or still own it.
-        if row.status in ("done", "skipped", "running"):
-            db.rollback()
-            return
-        row.status = "error"
-        row.detail = f"{reason} ref {error_id}"
-        row.completed_at = datetime.utcnow()
         db.commit()
+        # Conditional write: a drain may claim or finish this day after the read.
+        result = db.execute(
+            update(ConsolidationState)
+            .where(
+                ConsolidationState.id == row.id,
+                ConsolidationState.status.notin_(("done", "skipped", "running")),
+            )
+            .values(
+                status="error",
+                detail=f"{reason} ref {error_id}",
+                completed_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+        if result.rowcount == 0:
+            return
     except Exception as exc:  # noqa: BLE001 — never mask the original pull failure
         db.rollback()
         log.error(
