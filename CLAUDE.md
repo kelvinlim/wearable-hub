@@ -51,6 +51,12 @@ Stack: **FastAPI + React (Vite) + MariaDB**, Docker Compose. One backend app wit
   points sharing a start minute; overlapping pages) — without an immediate flush both get added
   and `uq_hdp_acct_dt_key` fails at `commit()` (a 500 on the consolidate path). See
   `_upsert_point` / `_upsert_hr_bucket` in `consolidation.py`.
+- **Consolidate one account at a time, and claim the queue row first.** Webhook bursts,
+  the scheduler drain, and the nightly job can overlap across the backend and scheduler
+  processes. `consolidate_due` claims `pending` → `running` and holds a per-account lock
+  (MariaDB `GET_LOCK`; SQLite tests use a process lock) for the pull. A drain failure must
+  not overwrite a `done`/`skipped` status written by the winner. `mark_dirty` on a
+  `running` day bumps `requested_at` and leaves it running so the finisher can re-queue.
 
 ## Google Health API reference
 

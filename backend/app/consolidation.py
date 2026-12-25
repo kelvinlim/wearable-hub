@@ -25,11 +25,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import delete, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.consol_lock import (
+    ConsolidationLockTimeout,
+    account_consolidation_lock,
+    try_account_consolidation_lock,
+)
 from app.crypto import decrypt, encrypt
 from app.dailywrite import upsert_daily as _upsert_daily
 from app.db import SessionLocal
@@ -806,7 +811,15 @@ def consolidate_day(db: Session, account: ProviderAccount, d: date) -> Consolida
     Days outside the subject's data-collection window are skipped (no API pull) so the window
     is enforced uniformly across every trigger that routes through here (real-time webhook,
     nightly safety-net, on-demand backfill). Archived subjects are skipped the same way —
-    they must already be revoked, so this is belt-and-suspenders against a leftover dirty day."""
+    they must already be revoked, so this is belt-and-suspenders against a leftover dirty day.
+
+    Serialized per provider account so overlapping webhook drains, the scheduler, the
+    nightly job, and on-demand pulls cannot rewrite `health_data_points` at the same time."""
+    with account_consolidation_lock(db, account.id):
+        return _consolidate_day_locked(db, account, d)
+
+
+def _consolidate_day_locked(db: Session, account: ProviderAccount, d: date) -> ConsolidationState:
     state = _get_or_create_state(db, account.id, d)
     if _subject_is_archived(account.subject):
         state.status, state.detail, state.completed_at = (
@@ -1064,59 +1077,319 @@ def consolidate_day(db: Session, account: ProviderAccount, d: date) -> Consolida
     return state
 
 
+def _fresh_state_row(db: Session, state_id: int) -> ConsolidationState | None:
+    """Re-read a queue row from the database, ignoring any stale identity-map copy."""
+    db.expire_all()
+    return db.scalar(
+        select(ConsolidationState)
+        .where(ConsolidationState.id == state_id)
+        .execution_options(populate_existing=True)
+    )
+
+
+def _next_requested_at(previous: datetime | None) -> datetime:
+    """Advance requested_at so a finisher can see a re-dirty even at 1-second DATETIME precision."""
+    now = datetime.utcnow()
+    if previous is not None and now <= previous:
+        return previous + timedelta(seconds=1)
+    return now
+
+
 def mark_dirty(db: Session, account_id: int, dates) -> int:
-    """Mark (account, day) rows `pending` for (re)consolidation. Returns count marked."""
+    """Mark (account, day) rows `pending` for (re)consolidation. Returns count marked.
+
+    A day already `running` stays running: flipping it to `pending` would let a second
+    drain claim it while the first pull is still writing points. The in-flight run
+    re-queues the day afterwards if `requested_at` moved. Status changes use a
+    conditional UPDATE so a concurrent claim cannot be overwritten from a stale read.
+    """
     n = 0
     for d in dates:
-        row = db.scalar(
-            select(ConsolidationState).where(
-                ConsolidationState.provider_account_id == account_id,
-                ConsolidationState.local_date == d,
+        for _attempt in range(4):
+            # End the current snapshot before each read. MariaDB REPEATABLE READ
+            # would otherwise keep showing the status from the first SELECT, so a
+            # failed conditional UPDATE could retry against a stale `done`/`error`.
+            db.commit()
+            row = db.scalar(
+                select(ConsolidationState)
+                .where(
+                    ConsolidationState.provider_account_id == account_id,
+                    ConsolidationState.local_date == d,
+                )
+                .execution_options(populate_existing=True)
             )
-        )
-        if row is None:
-            db.add(ConsolidationState(provider_account_id=account_id, local_date=d, status="pending"))
-        elif row.status != "pending":
-            row.status, row.requested_at, row.completed_at = "pending", datetime.utcnow(), None
+            if row is None:
+                try:
+                    db.add(
+                        ConsolidationState(
+                            provider_account_id=account_id,
+                            local_date=d,
+                            status="pending",
+                        )
+                    )
+                    db.commit()
+                    break
+                except IntegrityError:
+                    db.rollback()
+                    continue
+            if row.status == "pending":
+                break
+            bumped = _next_requested_at(row.requested_at)
+            if row.status == "running":
+                result = db.execute(
+                    update(ConsolidationState)
+                    .where(
+                        ConsolidationState.id == row.id,
+                        ConsolidationState.status == "running",
+                    )
+                    .values(requested_at=bumped)
+                )
+            else:
+                result = db.execute(
+                    update(ConsolidationState)
+                    .where(
+                        ConsolidationState.id == row.id,
+                        ConsolidationState.status == row.status,
+                    )
+                    .values(status="pending", completed_at=None, requested_at=bumped)
+                )
+            db.commit()
+            if result.rowcount == 1:
+                break
         n += 1
-    db.commit()
     return n
 
 
-def consolidate_due(db: Session, limit: int = 50) -> dict:
-    """Drain pending consolidation_state rows. Returns {done, errors}."""
+def _claim_pending_row(db: Session, state_id: int) -> bool:
+    """Atomically take a pending queue row. True if this drain owns it."""
+    result = db.execute(
+        update(ConsolidationState)
+        .where(
+            ConsolidationState.id == state_id,
+            ConsolidationState.status == "pending",
+        )
+        .values(status="running")
+    )
+    db.commit()
+    return result.rowcount == 1
+
+
+def reclaim_orphaned_running(db: Session) -> int:
+    """Return `running` rows to `pending` when no live worker holds the account lock.
+
+    A crashed drain leaves `running` behind. GET_LOCK / the SQLite thread lock is
+    released when that worker's connection or process dies, so a free lock means
+    the row is orphaned. A still-running worker holds the lock and is left alone.
+    """
     rows = list(
-        db.scalars(
-            select(ConsolidationState)
-            .where(ConsolidationState.status == "pending")
-            .order_by(ConsolidationState.requested_at)
-            .limit(limit)
+        db.execute(
+            select(ConsolidationState.id, ConsolidationState.provider_account_id).where(
+                ConsolidationState.status == "running"
+            )
         )
     )
-    done = errors = 0
-    for row in rows:
-        account = db.get(ProviderAccount, row.provider_account_id)
-        if account is None:
-            row.status, row.detail = "error", "no provider account"
+    # End the snapshot from the listing query. MariaDB REPEATABLE READ would otherwise
+    # hide a concurrent `done` commit when we re-read after taking the account lock.
+    db.commit()
+    reclaimed = 0
+    for state_id, account_id in rows:
+        with try_account_consolidation_lock(db, account_id) as acquired:
+            if not acquired:
+                continue
             db.commit()
-            errors += 1
+            result = db.execute(
+                update(ConsolidationState)
+                .where(
+                    ConsolidationState.id == state_id,
+                    ConsolidationState.status == "running",
+                )
+                .values(status="pending", detail=None)
+            )
+            db.commit()
+            if result.rowcount == 1:
+                reclaimed += 1
+    return reclaimed
+
+
+def _requeue_if_rerun_requested(
+    db: Session, state_id: int, claimed_requested_at: datetime | None
+) -> None:
+    """If a webhook dirtied this day while it was running, put it back on the queue."""
+    db.commit()
+    fresh = _fresh_state_row(db, state_id)
+    if fresh is None or fresh.status not in ("done", "skipped", "error"):
+        return
+    if claimed_requested_at is None or fresh.requested_at is None:
+        return
+    if fresh.requested_at > claimed_requested_at:
+        db.execute(
+            update(ConsolidationState)
+            .where(
+                ConsolidationState.id == state_id,
+                ConsolidationState.status == fresh.status,
+            )
+            .values(status="pending", completed_at=None, detail=None)
+        )
+        db.commit()
+
+
+def _record_drain_failure(
+    db: Session,
+    state_id: int,
+    account_id: int,
+    local_date: date,
+    exc: BaseException,
+    claimed_requested_at: datetime | None = None,
+) -> str:
+    """Persist a drain failure without clobbering a concurrent winner's `done`/`skipped`.
+
+    Only a row this drain still owns (`running`) is rewritten. A webhook that dirtied
+    the day during the failed pull re-queues it as `pending` instead of `error`.
+    Returns the status left on the row (`done`, `skipped`, `pending`, `error`, or `missing`).
+    """
+    db.rollback()
+    log.exception("consolidate_day failed for acct %s %s", account_id, local_date)
+    for _attempt in range(4):
+        db.commit()
+        fresh = _fresh_state_row(db, state_id)
+        if fresh is None:
+            return "missing"
+        if fresh.status in ("done", "skipped"):
+            log.warning(
+                "consolidate_day failed after concurrent success acct %s %s; keeping status=%s",
+                account_id,
+                local_date,
+                fresh.status,
+            )
+            return fresh.status
+        if fresh.status == "pending":
+            return "pending"
+        if fresh.status != "running":
+            return fresh.status
+        redirty = (
+            claimed_requested_at is not None
+            and fresh.requested_at is not None
+            and fresh.requested_at > claimed_requested_at
+        )
+        if isinstance(exc, ConsolidationLockTimeout) or redirty:
+            result = db.execute(
+                update(ConsolidationState)
+                .where(
+                    ConsolidationState.id == state_id,
+                    ConsolidationState.status == "running",
+                )
+                .values(status="pending", detail=None, completed_at=None)
+            )
+            db.commit()
+            if result.rowcount == 1:
+                return "pending"
             continue
+        # Match the requested_at we just read so a webhook bump between the read
+        # and this write cannot be stored as `error`.
+        error_where = [
+            ConsolidationState.id == state_id,
+            ConsolidationState.status == "running",
+        ]
+        if fresh.requested_at is None:
+            error_where.append(ConsolidationState.requested_at.is_(None))
+        else:
+            error_where.append(ConsolidationState.requested_at == fresh.requested_at)
+        result = db.execute(
+            update(ConsolidationState)
+            .where(*error_where)
+            .values(status="error", detail=str(exc)[:500])
+        )
+        db.commit()
+        if result.rowcount == 1:
+            return "error"
+    fresh = _fresh_state_row(db, state_id)
+    return fresh.status if fresh is not None else "missing"
+
+
+def consolidate_due(db: Session, limit: int = 50) -> dict:
+    """Drain pending consolidation_state rows. Returns {done, errors}.
+
+    Each row is claimed (`pending` → `running`) before the pull so overlapping webhook
+    BackgroundTasks, the 5-minute scheduler drain, and the nightly job cannot consolidate
+    the same (account, day) at once. Claiming is a conditional UPDATE, so it works on
+    MariaDB and on the SQLite test database.
+    """
+    reclaim_orphaned_running(db)
+    done = errors = 0
+    considered = 0
+    busy_accounts: set[int] = set()
+    while considered < limit:
+        pending = (
+            select(
+                ConsolidationState.id,
+                ConsolidationState.provider_account_id,
+                ConsolidationState.local_date,
+                ConsolidationState.requested_at,
+            )
+            .where(ConsolidationState.status == "pending")
+            .order_by(ConsolidationState.requested_at)
+            .limit(1)
+        )
+        if busy_accounts:
+            pending = pending.where(
+                ConsolidationState.provider_account_id.notin_(busy_accounts)
+            )
+        candidate = db.execute(pending).first()
+        if candidate is None:
+            break
+        considered += 1
+        state_id, account_id, local_date, claimed_requested_at = candidate
+        account = db.get(ProviderAccount, account_id)
+        if account is None:
+            if _claim_pending_row(db, state_id):
+                row = db.get(ConsolidationState, state_id)
+                if row is not None:
+                    row.status, row.detail = "error", "no provider account"
+                    db.commit()
+                errors += 1
+            continue
+        # Hold the account lock across claim + pull + failure recording so a
+        # concurrent reclaim cannot treat this `running` row as orphaned.
+        # Call the unlocked bodies: the public consolidate_day helpers take the same
+        # lock, and MariaDB GET_LOCK on a second connection would wait on ourselves.
+        # timeout=0: if another worker already owns this account, skip it and keep
+        # draining other accounts instead of parking a pool connection on GET_LOCK.
         try:
-            if account.provider == "oura":
-                from app import oura_ingest  # local import: oura_ingest imports this module
-                result = oura_ingest.consolidate_day(db, account, row.local_date)
-            else:
-                result = consolidate_day(db, account, row.local_date)
-            done += result.status == "done"
-            errors += result.status == "error"
-        except Exception as exc:  # noqa: BLE001 — one bad day shouldn't stop the drain
-            db.rollback()
-            log.exception("consolidate_day failed for acct %s %s", account.id, row.local_date)
-            fresh = db.get(ConsolidationState, row.id)
-            if fresh:
-                fresh.status, fresh.detail = "error", str(exc)[:500]
+            with account_consolidation_lock(db, account.id, timeout=0):
                 db.commit()
-            errors += 1
+                fresh = _fresh_state_row(db, state_id)
+                if fresh is None or fresh.status != "pending":
+                    continue
+                claimed_requested_at = fresh.requested_at
+                if not _claim_pending_row(db, state_id):
+                    continue
+                try:
+                    if account.provider == "oura":
+                        from app import oura_ingest  # local import: oura_ingest imports this module
+                        result = oura_ingest._consolidate_day_locked(db, account, local_date)
+                    else:
+                        result = _consolidate_day_locked(db, account, local_date)
+                    _requeue_if_rerun_requested(db, state_id, claimed_requested_at)
+                    done += result.status == "done"
+                    errors += result.status == "error"
+                except Exception as exc:  # noqa: BLE001 — one bad day shouldn't stop the drain
+                    left = _record_drain_failure(
+                        db,
+                        state_id,
+                        account.id,
+                        local_date,
+                        exc,
+                        claimed_requested_at=claimed_requested_at,
+                    )
+                    if left in ("done", "skipped"):
+                        done += left == "done"
+                    else:
+                        errors += 1
+                    if isinstance(exc, ConsolidationLockTimeout):
+                        busy_accounts.add(account.id)
+        except ConsolidationLockTimeout:
+            busy_accounts.add(account.id)
+            continue
     return {"done": done, "errors": errors}
 
 

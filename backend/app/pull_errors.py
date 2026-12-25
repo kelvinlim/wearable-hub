@@ -184,6 +184,14 @@ def classify_exception(exc: BaseException) -> tuple[str, int, str]:
             503,
             "The database timed out waiting to save device authorization.",
         )
+    from app.consol_lock import ConsolidationLockTimeout
+
+    if isinstance(exc, ConsolidationLockTimeout):
+        return (
+            REASON_DB_LOCK,
+            503,
+            "Another consolidation for this device is still running.",
+        )
     if isinstance(exc, OperationalError):
         return (
             REASON_DATABASE,
@@ -267,14 +275,30 @@ def persist_day_error(db: Session, account_id: int, d: date, reason: str, error_
     Swallows persistence failures — the HTTP error is the researcher-facing signal.
     Detail is reason + ref only (no exception text).
     """
+    from sqlalchemy import update
+
     from app.consolidation import _get_or_create_state
+    from app.models import ConsolidationState
 
     try:
         row = _get_or_create_state(db, account_id, d)
-        row.status = "error"
-        row.detail = f"{reason} ref {error_id}"
-        row.completed_at = datetime.utcnow()
         db.commit()
+        # Conditional write: a drain may claim or finish this day after the read.
+        result = db.execute(
+            update(ConsolidationState)
+            .where(
+                ConsolidationState.id == row.id,
+                ConsolidationState.status.notin_(("done", "skipped", "running")),
+            )
+            .values(
+                status="error",
+                detail=f"{reason} ref {error_id}",
+                completed_at=datetime.utcnow(),
+            )
+        )
+        db.commit()
+        if result.rowcount == 0:
+            return
     except Exception as exc:  # noqa: BLE001 — never mask the original pull failure
         db.rollback()
         log.error(
@@ -338,7 +362,12 @@ def run_on_demand_range(
                 failure.error_id,
                 "".join(traceback.format_tb(exc.__traceback__)),
             )
-            persist_day_error(db, account_id, d, failure.reason, failure.error_id)
+            from app.consol_lock import ConsolidationLockTimeout
+
+            # A lock timeout means this request never started the pull. Do not stamp
+            # `error` over a day another worker still owns or has already finished.
+            if not isinstance(exc, ConsolidationLockTimeout):
+                persist_day_error(db, account_id, d, failure.reason, failure.error_id)
             raise HTTPException(
                 status_code=failure.status_code, detail=failure.as_detail()
             ) from None

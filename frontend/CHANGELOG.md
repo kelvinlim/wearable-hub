@@ -4,6 +4,28 @@ All notable changes to Wearable Hub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); this is pre-1.0, so it tracks
 milestone progress rather than released versions.
 
+## [0.9.12] — 2026-12-25
+
+### Fixed
+
+- **Overlapping Fitbit consolidation no longer fails with `StaleDataError` or
+  overwrites a successful day with `error`.** Webhook bursts each started a
+  background drain, and those drains could overlap the scheduler and nightly
+  jobs. None of them claimed `consolidation_state` rows, so two workers pulled
+  the same subject-day, one deleted/reinserted `health_data_points`, and the
+  other updated a row that was already gone. The drain now claims `pending` →
+  `running`, holds a per-account MariaDB `GET_LOCK` (a process lock on SQLite)
+  for the pull, and a failed run leaves a concurrent `done`/`skipped` in place.
+  A webhook that arrives while a day is `running` re-queues it after the
+  in-flight pull. Status changes use conditional updates so a stale read cannot
+  flip a live `running` day back to `pending`, and a failed pull re-queues a
+  day that was dirtied again. A drain skips an account whose lock is busy
+  instead of waiting on `GET_LOCK`, so overlapping webhook drains do not pin
+  the connection pool. Days currently stuck in `error` after a successful
+  concurrent write can be re-queued safely after deploy
+  (`POST /admin/consolidate/run-due` or the nightly job); the stored daily
+  rows are already present.
+
 ## [0.9.11] — 2026-12-25
 
 ### Added
